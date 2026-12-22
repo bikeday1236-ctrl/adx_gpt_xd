@@ -41,12 +41,13 @@ class ApiError(Exception):
     pass
 
 
-async def ask(prompt: str, max_tokens: int = MAX_TOKENS) -> str:
+async def ask(prompt: str) -> str:
     payload = {
         "model": MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": TEMPERATURE,
-        "max_tokens": max_tokens,
+        "max_tokens": MAX_TOKENS,
+        "reasoning_effort": "low",
     }
     timeout = aiohttp.ClientTimeout(total=TIMEOUT)
     try:
@@ -185,7 +186,7 @@ async def main():
         sys.exit("Немає UNCENSOREDLABS_KEY_1 / KEY_2")
     if "--check" in sys.argv:
         try:
-            await ask("Відповідай одним словом: ок", max_tokens=50)
+            await ask("Відповідай одним словом: ок")
         except ApiError as e:
             sys.exit(f"API не працює: {e}")
         print("API працює")

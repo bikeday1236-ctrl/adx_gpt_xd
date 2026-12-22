@@ -1,0 +1,39 @@
+name: ADHGPT bot
+
+on:
+  push:
+    branches: [main]
+    paths: [bot.py, requirements.txt, .github/workflows/bot.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adhgpt-bot
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      UNCENSOREDLABS_KEY_1: ${{ secrets.UNCENSOREDLABS_KEY_1 }}
+      UNCENSOREDLABS_KEY_2: ${{ secrets.UNCENSOREDLABS_KEY_2 }}
+      MODEL: ${{ vars.MODEL }}
+      TEMPERATURE: ${{ vars.TEMPERATURE }}
+      MAX_TOKENS: ${{ vars.MAX_TOKENS }}
+      TIMEOUT: ${{ vars.TIMEOUT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Перевірка API
+        run: python bot.py --check
+      - name: Запуск бота
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          RUN_SECONDS: "20700"
+        run: python bot.py

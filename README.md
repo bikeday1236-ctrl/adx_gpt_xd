@@ -1,1 +1,0 @@
-# adx_gpt_xd

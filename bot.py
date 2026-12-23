@@ -40,8 +40,8 @@ HELP = (
     "Напиши /адхгпт и свой запрос, например:\n"
     "/адхгпт объясни, что такое Python\n\n"
     "/адхгпт! — думать тщательнее (дольше, до 16К токенов)\n\n"
-    "Можно ответить (Reply) этой командой на чужое сообщение "
-    "или ответить на сообщение бота.\n"
+    "Можно ответить (Reply) этой командой на любое сообщение. "
+    "Бот тоже увидит это сообщение.\n"
     "Про чат: /адхгпт сколько сообщений в чате за день и кто в топ-3\n"
     "/адхгпт что обсуждали в чате за 3 часа\n\n"
     "/фото кот в космосе — нарисовать картинку\n\n"
@@ -326,14 +326,9 @@ async def photo(message: Message, bot: Bot):
         busy.discard(user_id)
 
 
-@dp.message(F.text & ~F.text.startswith("/"))
-async def text_message(message: Message, bot: Bot):
-    reply = message.reply_to_message
-    to_bot = bool(reply and reply.from_user and reply.from_user.id == bot.id)
-    if to_bot:
-        await generate(message, build(message.text, reply.text or reply.caption))
-    elif message.chat.type == "private":
-        await generate(message, build(message.text, None))
+@dp.message(F.chat.type == "private", F.text & ~F.text.startswith("/"))
+async def text_message(message: Message):
+    await generate(message, build(message.text, None))
 
 
 async def stop_later():

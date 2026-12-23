@@ -18,6 +18,7 @@ from aiogram.types import BufferedInputFile, Message
 
 API_URL = os.getenv("API_URL") or "https://uncensoredlabs.dev/v1/chat/completions"
 MODEL = os.getenv("MODEL") or "qwen4-35b-a3b-abliterated"
+DEEP_MODEL = os.getenv("DEEP_MODEL") or MODEL
 TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
 MAX_TOKENS = int(os.getenv("MAX_TOKENS") or 2048)
 TIMEOUT = int(os.getenv("TIMEOUT") or 120)
@@ -25,7 +26,15 @@ DEEP_MAX_TOKENS = int(os.getenv("DEEP_MAX_TOKENS") or 16384)
 DEEP_TIMEOUT = int(os.getenv("DEEP_TIMEOUT") or 300)
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL") or 3)
 RUN_SECONDS = int(os.getenv("RUN_SECONDS") or 0)  # 0 = без обмеження
-KEYS = [k for k in (os.getenv("UNCENSOREDLABS_KEY_1"), os.getenv("UNCENSOREDLABS_KEY_2")) if k]
+# (ключ, адрес, модель); второй провайдер по умолчанию тот же, что первый
+PROVIDERS = [
+    (key, url, model)
+    for key, url, model in (
+        (os.getenv("UNCENSOREDLABS_KEY_1"), API_URL, MODEL),
+        (os.getenv("UNCENSOREDLABS_KEY_2"), os.getenv("API_URL_2") or API_URL, os.getenv("MODEL_2") or MODEL),
+    )
+    if key
+]
 
 # Команда кирилицею не є "справжньою" командою Telegram, тому розбираємо її самі
 CMD = re.compile(r"^/(?:адхгпт|adhgpt)(!)?(?:@(\w+))?(!)?(?:(?:\s+|(?<=!))(.*))?$", re.I | re.S)
@@ -199,9 +208,17 @@ async def ask(prompt: str, deep: bool = False, system: str | None = None) -> str
     timeout = aiohttp.ClientTimeout(total=DEEP_TIMEOUT if deep else TIMEOUT)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            for number, key in enumerate(KEYS, 1):
+            for number, (key, url, model) in enumerate(PROVIDERS, 1):
+                payload["model"] = DEEP_MODEL if deep and number == 1 else model
                 headers = {"Authorization": f"Bearer {key}"}
-                async with session.post(API_URL, json=payload, headers=headers) as resp:
+                resp = await session.post(url, json=payload, headers=headers)
+                if resp.status == 400:
+                    # некоторые модели не принимают эти параметры
+                    log.warning("HTTP 400, повтор без лишних параметров")
+                    resp.release()
+                    plain = {k: v for k, v in payload.items() if k not in ("temperature", "reasoning_effort")}
+                    resp = await session.post(url, json=plain, headers=headers)
+                async with resp:
                     if resp.status in (401, 403, 429):
                         log.warning("Ключ %s: HTTP %s", number, resp.status)
                         continue
@@ -405,7 +422,7 @@ async def stop_later():
 
 
 async def main():
-    if not KEYS:
+    if not PROVIDERS:
         sys.exit("Немає UNCENSOREDLABS_KEY_1 / KEY_2")
     if "--check" in sys.argv:
         try:

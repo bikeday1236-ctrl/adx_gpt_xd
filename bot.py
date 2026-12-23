@@ -36,6 +36,16 @@ PROVIDERS = [
     if key
 ]
 
+
+def full_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    return url + "/chat/completions" if url.endswith("/v1") else url
+
+
+PROVIDERS = [(k.strip(), full_url(u), m.strip()) for k, u, m in PROVIDERS]
+for _, url, model in PROVIDERS:
+    print("Провайдер:", url, "модель:", model, flush=True)
+
 # Команда кирилицею не є "справжньою" командою Telegram, тому розбираємо її самі
 CMD = re.compile(r"^/(?:адхгпт|adhgpt)(!)?(?:@(\w+))?(!)?(?:(?:\s+|(?<=!))(.*))?$", re.I | re.S)
 

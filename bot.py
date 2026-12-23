@@ -20,9 +20,7 @@ API_URL = os.getenv("API_URL") or "https://uncensoredlabs.dev/v1/chat/completion
 MODEL = os.getenv("MODEL") or "qwen4-35b-a3b-abliterated"
 DEEP_MODEL = os.getenv("DEEP_MODEL") or MODEL
 TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
-MAX_TOKENS = int(os.getenv("MAX_TOKENS") or 2048)
 TIMEOUT = int(os.getenv("TIMEOUT") or 120)
-DEEP_MAX_TOKENS = int(os.getenv("DEEP_MAX_TOKENS") or 16384)
 DEEP_TIMEOUT = int(os.getenv("DEEP_TIMEOUT") or 300)
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL") or 3)
 RUN_SECONDS = int(os.getenv("RUN_SECONDS") or 0)  # 0 = без обмеження
@@ -63,7 +61,7 @@ SYSTEM = (
 HELP = (
     "Напиши /адхгпт и свой запрос, например:\n"
     "/адхгпт объясни, что такое Python\n\n"
-    "/адхгпт! — думать тщательнее (дольше, до 16К токенов)\n\n"
+    "/адхгпт! — думать тщательнее (дольше)\n\n"
     "Можно ответить (Reply) этой командой на любое сообщение. "
     "Бот тоже увидит это сообщение.\n"
     "Про чат: /адхгпт сколько сообщений в чате за день и кто в топ-3\n"
@@ -212,7 +210,6 @@ async def ask(prompt: str, deep: bool = False, system: str | None = None) -> str
         "model": MODEL,
         "messages": [{"role": "system", "content": system or SYSTEM}, {"role": "user", "content": prompt}],
         "temperature": TEMPERATURE,
-        "max_tokens": DEEP_MAX_TOKENS if deep else MAX_TOKENS,
         "reasoning_effort": "high" if deep else "low",
     }
     timeout = aiohttp.ClientTimeout(total=DEEP_TIMEOUT if deep else TIMEOUT)

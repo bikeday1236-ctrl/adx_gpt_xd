@@ -1,2 +1,3 @@
 aiogram
 cairosvg
+imageio-ffmpeg

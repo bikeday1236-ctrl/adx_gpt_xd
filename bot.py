@@ -16,7 +16,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BufferedInputFile, Message
 
-API_URL = "https://uncensoredlabs.dev/v1/chat/completions"
+API_URL = os.getenv("API_URL") or "https://uncensoredlabs.dev/v1/chat/completions"
 MODEL = os.getenv("MODEL") or "qwen4-35b-a3b-abliterated"
 TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
 MAX_TOKENS = int(os.getenv("MAX_TOKENS") or 2048)

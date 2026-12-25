@@ -29,7 +29,13 @@ import ijson
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from chat_import import ImportIssue, import_group
 from editor import drive, quick
@@ -154,6 +160,7 @@ SYSTEM = (
 HELP = (
     "Напиши /адхгпт и свой запрос, например:\n"
     "/адхгпт объясни, что такое Python\n\n"
+    "/adx_model — выбор модели ответов, /adx_model default — вернуть MODEL хостинга\n"
     "/адхгпт! — думать тщательнее (дольше)\n\n"
     "Можно ответить (Reply) этой командой на любое сообщение. "
     "Бот тоже увидит это сообщение.\n"
@@ -231,6 +238,7 @@ with db:
     db.execute(
         "CREATE TABLE IF NOT EXISTS forgotten(chat INTEGER, uid INTEGER, until_ts INTEGER, PRIMARY KEY(chat,uid))"
     )
+    db.execute("CREATE TABLE IF NOT EXISTS reply_models(chat INTEGER PRIMARY KEY, model TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS full_history(chat INTEGER PRIMARY KEY)")
     db.execute(
         "DELETE FROM log WHERE chat NOT IN (SELECT chat FROM full_history) AND ts < ?",
@@ -888,7 +896,7 @@ KIND_SYSTEM = (
 )
 
 
-async def request_kind(request: str) -> str:
+async def request_kind(request: str, selected=None) -> str:
     if MEMBER_REQUEST.fullmatch(request.strip()):
         return "members"
     if re.search(
@@ -902,7 +910,7 @@ async def request_kind(request: str) -> str:
     ):
         return "chat"
     try:
-        answer = (await ask(request[:1500], system=KIND_SYSTEM)).lower()
+        answer = (await ask(request[:1500], system=KIND_SYSTEM, selected=selected)).lower()
     except ApiError:
         return "normal"
     found = re.search(r"stats|chat|normal", answer)
@@ -1014,7 +1022,7 @@ CHAT_SYSTEM = (
 )
 
 
-async def chat_report(message, request, deep=False):
+async def chat_report(message, request, deep=False, selected=None):
     start, end, period = stats_period(request)
     scope = scope_of(message)
     nick = re.search(r"@(\w+)", request)
@@ -1074,7 +1082,7 @@ async def chat_report(message, request, deep=False):
             try:
                 deadline = job.started + QUICK_SECONDS - 8 if job else None
                 async with asyncio.timeout_at(deadline):
-                    summary = await ask(body, deep=deep and final, system=CHAT_SYSTEM)
+                    summary = await ask(body, deep=deep and final, system=CHAT_SYSTEM, selected=selected)
             except (ApiError, TimeoutError):
                 if not processed:
                     raise
@@ -1123,7 +1131,14 @@ async def read_reply(resp) -> dict:
     return {"content": "".join(parts), "tool_calls": [{"function": fn} for fn in functions.values()]}
 
 
-async def complete(messages: list, deep: bool = False, tools: list | None = None, art: bool = False) -> dict:
+async def complete(
+    messages: list,
+    deep: bool = False,
+    tools: list | None = None,
+    art: bool = False,
+    *,
+    selected: str | None = None,
+) -> dict:
     has_media = any(isinstance(m["content"], list) for m in messages)
     timeout = aiohttp.ClientTimeout(total=DEEP_TIMEOUT if deep else TIMEOUT)
     if art:  # в потоке важна не общая длина, а пауза между кусками
@@ -1132,6 +1147,8 @@ async def complete(messages: list, deep: bool = False, tools: list | None = None
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for number, (key, url, model) in enumerate(PROVIDERS, 1):
                 model = DEEP_MODEL if deep and number == 1 else model
+                if selected and not art:
+                    model = selected
                 if art and number == 1:
                     model = ART_MODEL or DEEP_MODEL
                 if has_media and VISION_MODEL:
@@ -1184,9 +1201,13 @@ def clean(text: str | None) -> str:
     return re.sub(r"<think>.*?</think>|<tool_call>.*?</tool_call>", "", text or "", flags=re.S).strip()
 
 
-async def ask(prompt: str, deep: bool = False, system: str | None = None) -> str:
+async def ask(
+    prompt: str, deep: bool = False, system: str | None = None, *, selected: str | None = None
+) -> str:
     reply = await complete(
-        [{"role": "system", "content": system or SYSTEM}, {"role": "user", "content": prompt}], deep
+        [{"role": "system", "content": system or SYSTEM}, {"role": "user", "content": prompt}],
+        deep,
+        selected=selected,
     )
     text = clean(reply.get("content"))
     if not text:
@@ -1934,6 +1955,119 @@ async def edit_video(plan: dict, video, source: str, folder: str) -> str:
     return out
 
 
+REPLY_MODELS = {
+    "gpt-6.3-astra": "GPT 6.3 Astra",
+    "gpt-6.2-sol": "GPT 6.2 Sol",
+    "gpt-6.1-terra": "GPT 6.1 Terra",
+    "gpt-6-luna": "GPT 6 Luna",
+    "claude-fable-5-2": "Fable 5.2",
+    "claude-opus-5-6": "Opus 5.6",
+    "claude-sonnet-5-6": "Sonnet 5.6",
+    "claude-haiku-5-5": "Haiku 5.5",
+    "deepseek-v4-pro": "DeepSeek V4 Pro",
+    "deepseek-v4.1-flash-1214": "DS 4.1 Flash",
+    "deepseek/deepseek-v4.1-flash-1214-uncensored": "DeepSeek V4.1 Flash Uncensored",
+    "glm-5.3-flash": "GLM 5.3 Flash",
+    "glm-5.3": "GLM 5.3",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "minimax-m3.1-flash-preview": "MiniMax M3.1",
+    "qwen3.8-flash": "Qwen 3.8 Flash",
+    "kimi-k3.1-pro": "Kimi K3.1 Pro",
+}
+
+
+def reply_model(chat):
+    row = db.execute("SELECT model FROM reply_models WHERE chat=?", (chat,)).fetchone()
+    return row[0] if row and row[0] in REPLY_MODELS else None
+
+
+def set_reply_model(chat, choice):
+    with db:
+        if choice == "default":
+            db.execute("DELETE FROM reply_models WHERE chat=?", (chat,))
+        elif choice in REPLY_MODELS:
+            db.execute("INSERT OR REPLACE INTO reply_models VALUES(?,?)", (chat, choice))
+        else:
+            raise ValueError("Неизвестная модель")
+
+
+def model_menu(chat):
+    current = reply_model(chat)
+
+    def button(key, label):
+        mark = "✓ " if key == (current or "default") else ""
+        return InlineKeyboardButton(text=mark + label, callback_data="adxmodel:" + key)
+
+    rows = [[button("default", "По умолчанию · MODEL")]]
+    pending = []
+    for key, label in REPLY_MODELS.items():
+        item = button(key, label)
+        if len(label) > 20:
+            if pending:
+                rows.append(pending)
+                pending = []
+            rows.append([item])
+        else:
+            pending.append(item)
+            if len(pending) == 2:
+                rows.append(pending)
+                pending = []
+    if pending:
+        rows.append(pending)
+    title = current or f"{MODEL} (по умолчанию)"
+    return (
+        f"Модель ответов в этом чате — {title}\nВыбор действует со следующего запроса.",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+async def may_change_model(chat, user, bot):
+    if not user or user.is_bot:
+        return False
+    if chat.type == "private":
+        return chat.id == user.id
+    if chat.type not in ("group", "supergroup"):
+        return False
+    try:
+        member = await bot.get_chat_member(chat.id, user.id)
+    except TelegramAPIError:
+        return False
+    return member.status in ("creator", "administrator")
+
+
+@dp.message(Command("adx_model"))
+async def choose_model(message: Message, bot: Bot):
+    if message.sender_chat or not await may_change_model(message.chat, message.from_user, bot):
+        return await message.reply("Модель группы меняет администратор от своего имени.")
+    parts = (message.text or message.caption or "").split(maxsplit=1)
+    if len(parts) > 1:
+        choice = parts[1].strip().lower()
+        if choice == "default" or choice in REPLY_MODELS:
+            set_reply_model(message.chat.id, choice)
+        else:
+            return await message.reply("Нет такой текстовой модели. Открой /adx_model для выбора.")
+    text, keyboard = model_menu(message.chat.id)
+    await message.reply(text, reply_markup=keyboard)
+
+
+@dp.callback_query(F.data.startswith("adxmodel:"))
+async def model_button(callback: CallbackQuery, bot: Bot):
+    message = callback.message
+    if not isinstance(message, Message) or not await may_change_model(message.chat, callback.from_user, bot):
+        return await callback.answer("Нет прав на смену модели.", show_alert=True)
+    choice = callback.data.partition(":")[2]
+    if choice != "default" and choice not in REPLY_MODELS:
+        return await callback.answer("Открой /adx_model заново.", show_alert=True)
+    set_reply_model(message.chat.id, choice)
+    text, keyboard = model_menu(message.chat.id)
+    await callback.answer("Выбрано · " + REPLY_MODELS.get(choice, "По умолчанию"))
+    try:
+        await message.edit_text(text, reply_markup=keyboard)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in exc.message.lower():
+            raise
+
+
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer("Привет! Я ADHGPT.\n\n" + HELP)
@@ -1942,6 +2076,8 @@ async def start(message: Message):
 @dp.message(F.text.regexp(r"^/(?:забудь|forget)(?:@\w+)?\s*$"))
 async def forget(message: Message):
     with db:
+        if message.chat.type == "private":
+            db.execute("DELETE FROM reply_models WHERE chat=?", (message.chat.id,))
         db.execute(
             "INSERT OR REPLACE INTO forgotten VALUES(?,?,?)",
             (message.chat.id, message.from_user.id, int(time.time())),
@@ -3335,11 +3471,12 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     reply = message.reply_to_message
     key = user_key(message)
     group = message.chat.type != "private"
+    selected = reply_model(message.chat.id)
     kind = "normal"
     if group and (media_of(message) or media_of(reply)) and MEMBER_REQUEST.fullmatch(request.strip()):
         kind = "members"
     elif group and not media_of(message) and not media_of(reply):
-        kind = await request_kind(request)
+        kind = await request_kind(request, selected)
     if kind == "stats":
         await send(message, stats_answer(message, request))
         return
@@ -3350,7 +3487,7 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         current = JOBS.get(key)
         if current and getattr(current, "deadline", None):
             current.deadline.reschedule(current.started + QUICK_SECONDS)
-        report = await chat_report(message, request, deep)
+        report = await chat_report(message, request, deep, selected)
         await message.reply(
             report or "За этот период в доступной истории темы нет сообщений. Проверь /chatinfo."
         )
@@ -3391,6 +3528,7 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
             [{"role": "system", "content": SYSTEM}, *dialog.get(key, []), {"role": "user", "content": content}],
             deep,
             TOOLS,
+            selected=selected,
         )
 
     try:

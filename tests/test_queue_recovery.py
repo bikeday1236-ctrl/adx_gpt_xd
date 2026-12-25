@@ -202,6 +202,38 @@ class QueueRecovery(unittest.IsolatedAsyncioTestCase):
             await self.bot.art_once("svg", "first")
         self.assertEqual(post.call_count, 2)
 
+    async def test_resume_svg(self):
+        post = self.responses(
+            [b'data: {"choices":[{"delta":{"content":"<svg><rect"}}]}'],
+            {"choices": [{"message": {"content": " width='2'/></svg>"}}]},
+        )
+        self.assertEqual(
+            await self.bot.art_once("svg", "draw", images=["a", "b"]), "<svg><rect width='2'/></svg>"
+        )
+        attempt = post.call_args.kwargs["json"]
+        self.assertEqual(attempt["messages"][-2]["content"], "<svg><rect")
+        self.assertEqual(len(attempt["messages"][1]["content"]), 3)
+
+    async def test_resume_world(self):
+        post = self.responses(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": '{"objects":[', "reasoning_content": "private"},
+                    }
+                ]
+            },
+            {"choices": [{"message": {"content": '{"shape":"box"}]}'}}]},
+        )
+        self.assertEqual(await self.bot.art_once("world3d", "draw"), '{"objects":[{"shape":"box"}]}')
+        self.assertNotIn("private", str(post.call_args))
+
+    async def test_complete_without_done(self):
+        post = self.responses([b'data: {"choices":[{"delta":{"content":"<svg><rect/></svg>"}}]}'])
+        self.assertEqual(await self.bot.art_once("svg", "draw"), "<svg><rect/></svg>")
+        self.assertEqual(post.call_count, 1)
+
     async def test_capacity_not_payment(self):
         post = self.responses(
             [b'data: {"error":{"message":"insufficient resources","request_id":402}}'],

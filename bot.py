@@ -1133,7 +1133,7 @@ async def stream_lines(content):
         yield buffer.strip()
 
 
-async def read_reply(resp) -> dict:
+async def read_reply(resp, *, scene_parts=None) -> dict:
     """Обычный JSON или поток SSE, включая последнее событие без перевода строки."""
     if "text/event-stream" not in resp.headers.get("Content-Type", "").lower():
         body = await resp.json()
@@ -1141,8 +1141,13 @@ async def read_reply(resp) -> dict:
             raise ValueError("Нужен ответ JSON")
         if body.get("error"):
             raise provider.failure(body["error"])
-        return reply_delta((body.get("choices") or [{}])[0])
-    parts, finished = [], False
+        choice = (body.get("choices") or [{}])[0]
+        result = reply_delta(choice)
+        if scene_parts is not None and choice.get("finish_reason") in ("length", "max_tokens"):
+            scene_parts.append(result["content"])
+            raise ApiError("Модель достигла предела токенов ответа.", 502)
+        return result
+    parts, finished = scene_parts if scene_parts is not None else [], False
     functions = {}
     async for line in stream_lines(resp.content):
         if not line.startswith(b"data:"):
@@ -1168,6 +1173,8 @@ async def read_reply(resp) -> dict:
             if choice.get("message") and not choice.get("delta") and delta["content"]:
                 parts.clear()
             parts.append(delta["content"])
+            if scene_parts is not None and choice.get("finish_reason") in ("length", "max_tokens"):
+                raise ApiError("Модель достигла предела токенов ответа.", 502)
             for call in delta.get("tool_calls") or []:
                 fn = functions.setdefault(call.get("index", 0), {"name": "", "arguments": ""})
                 for k in fn:
@@ -1248,19 +1255,26 @@ async def complete_once(
                     ) as resp:
                         status = resp.status
                         if status == 200:
+                            fragments = [] if art else None
                             try:
-                                reply = await read_reply(resp)
+                                reply = await read_reply(resp, scene_parts=fragments)
                             except ApiError as exc:
                                 log.warning(
                                     "Model %s HTTP 200 stream=%s: %s", model, bool(payload.get("stream")), exc
                                 )
                                 if payload.get("stream") and exc.status in provider.TRANSIENT:
                                     provider.pause_stream(url, model)
-                                raise ApiError(f"{model} · {exc}", exc.status) from exc
+                                error = ApiError(f"{model} · {exc}", exc.status)
+                                if fragments and exc.status in provider.TRANSIENT:
+                                    error.partial = "".join(fragments)
+                                raise error from exc
                             except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError) as exc:
                                 if payload.get("stream"):
                                     provider.pause_stream(url, model)
-                                raise ApiError("Прервалась передача ответа модели.", 502) from exc
+                                error = ApiError(f"{model} · Прервалась передача ответа модели.", 502)
+                                if fragments:
+                                    error.partial = "".join(fragments)
+                                raise error from exc
                             if art or creative:
                                 log.info(
                                     "Модель %s приняла effort=%s",
@@ -1594,6 +1608,27 @@ REVIEW = (
 )
 
 
+def scene_fragment(raw):
+    """Only resume visible SVG or JSON. Normal scene validation still runs afterwards."""
+    text = re.sub(r"<think>.*?(?:</think>|$)", "", raw, flags=re.S)
+    text = re.sub(r"^\s*```(?:xml|svg|json)?\s*", "", text, flags=re.I).lstrip()
+    text = re.sub(r"\s*```\s*$", "", text)
+    if not text or len(text) > 60000 or "<tool_call>" in text:
+        return "", False
+    if re.match(r"<svg\b", text, re.I):
+        try:
+            ET.fromstring(text)
+        except ET.ParseError:
+            return text, False
+        return text, True
+    if text.startswith("{"):
+        try:
+            return text, isinstance(json.loads(text), dict)
+        except (ValueError, RecursionError):
+            return text, False
+    return "", False
+
+
 async def art_once(
     system: str,
     prompt: str,
@@ -1615,29 +1650,57 @@ async def art_once(
                 {"type": "image_url", "image_url": {"url": data_url(x, "image/png")}} for x in images
             ]
         messages += [{"role": "assistant", "content": previous}, {"role": "user", "content": content}]
+    prefix = ""
+    reason = "Пустой ответ."
     try:
         text = clean((await complete(messages, art=True)).get("content"))
     except ApiError as exc:
-        if optional or exc.status not in provider.TRANSIENT:
+        if exc.status not in provider.TRANSIENT:
+            raise
+        reason = str(exc)
+        prefix, ready = scene_fragment(getattr(exc, "partial", ""))
+        if ready:
+            return prefix
+        if optional:
             raise
         text = ""
     if not text and not optional:
-        await retry_notice("Не получил сцену целиком · повторяю без потока 2/2")
         retry = [dict(messages[0]), *messages[1:]]
-        retry[0]["content"] += (
-            "\nВыдай компактный, но полностью законченный результат в исходном формате. "
-            "Сохрани главного героя, действие, длительность и движение камеры. "
-            "Упрости второстепенные детали, если нужно. Без пояснений."
-        )
+        if prefix:
+            await retry_notice(f"Получил {len(prefix)} символов сцены · запрашиваю продолжение 2/2")
+            retry += [
+                {"role": "assistant", "content": prefix},
+                {
+                    "role": "user",
+                    "content": "Продолжи код точно со следующего символа. Верни только недостающий конец до закрытия документа, без повторов и Markdown.",
+                },
+            ]
+        else:
+            await retry_notice("Не получил сцену целиком · повторяю без потока 2/2")
+            retry[0]["content"] += (
+                "\nВыдай компактный, но полностью законченный результат в исходном формате. "
+                "Сохрани главного героя, действие, длительность и движение камеры. "
+                "Упрости второстепенные детали, если нужно. Без пояснений."
+            )
         try:
-            text = clean((await complete(retry, art=True, plain_art=True)).get("content"))
+            tail = (await complete(retry, art=True, plain_art=True)).get("content") or ""
         except ApiError as exc:
             if exc.status not in provider.TRANSIENT:
                 raise
-            raise ApiError(
-                "После двух попыток модель не передала сцену целиком. Проверь модель для сцен в /adx_model.",
-                exc.status,
-            ) from exc
+            tail = getattr(exc, "partial", "")
+            if not scene_fragment(prefix + tail)[1]:
+                raise ApiError(
+                    f"После двух попыток сцена не готова. 1/2 — {reason} 2/2 — {exc}", exc.status
+                ) from exc
+        text = clean(tail)
+        if prefix and text:
+            whole, ready = scene_fragment(tail)
+            if ready:
+                return whole
+            joined, ready = scene_fragment(prefix + tail)
+            if not ready:
+                raise ApiError(f"Не удалось соединить части сцены. 1/2 — {reason} 2/2 — неполный код.", 502)
+            return joined
     if not text:
         model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
         raise ApiError(f"Не получил код сцены от {model}. Проверь модель для генерации в /adx_model.")

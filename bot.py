@@ -21,7 +21,9 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 import aiohttp
@@ -38,7 +40,7 @@ from aiogram.types import (
 )
 
 from chat_import import ImportIssue, import_group
-from editor import drive, quick, scene3d
+from editor import production, quick, scene3d
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
 from editor.jobs import Job
@@ -73,6 +75,7 @@ from editor.telegram import (
     diagnostics,
     send_mp4,
     update_status,
+    video_info,
 )
 
 CF_TOKEN = (os.getenv("CF_API_TOKEN") or "").strip()
@@ -84,9 +87,9 @@ API_URL = os.getenv("API_URL") or "https://uncensoredlabs.dev/v1/chat/completion
 MODEL = os.getenv("MODEL") or "qwen4-35b-a3b-abliterated"
 DEEP_MODEL = os.getenv("DEEP_MODEL") or MODEL
 VISION_MODEL = os.getenv("VISION_MODEL")  # модель для картинок, если основная их не видит
-ART_MODEL = os.getenv("ART_MODEL")  # модель для рисования кодом (по умолчанию DEEP_MODEL)
-ART_MAX_TOKENS = int(os.getenv("ART_MAX_TOKENS") or 6144)
-ART_EFFORT = os.getenv("ART_EFFORT") or "low"  # low экономит лимит
+ART_MODEL = os.getenv("ART_MODEL")
+ART_SELECTION = ContextVar("art_selection", default=None)
+ART_MAX_TOKENS = int(os.getenv("ART_MAX_TOKENS") or 16384)
 ART_ROUNDS = int(os.getenv("ART_ROUNDS") or 0)  # сколько раз посмотреть и поправить, 0 = не смотреть
 TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
 TIMEOUT = int(os.getenv("TIMEOUT") or 120)
@@ -142,7 +145,7 @@ SYSTEM = (
     " Если дают референс и фото и просят «сделай такое же» — вызывай compose: фон и звук из референса, "
     "фото слоями поверх персонажа (по очереди по времени, если фото несколько), front — то, что перед ним. "
     "Если просят поправить прошлый результат — возьми прошлые параметры compose и измени только нужное. "
-    " Для монтажа выбирай один подходящий инструмент на результат. Если задан пресет, передай его точно. "
+    " Для независимых результатов вызывай до двух инструментов за раз. Для генерации с монтажом вызови animate, затем make_edit, где файл 1 — созданное видео. Если задан пресет, передай его точно. "
     "Не включай дрожание, вспышки или бит без просьбы. Сохраняй порядок файлов и исходный звук, "
     "если не попросили иначе. Если нужны несколько отрезков разных видео, задай clips. "
     "Для рисунка кодом или анимации передай исходное описание, цвета, формат, точный текст и пожелания. "
@@ -1179,11 +1182,12 @@ async def complete(
     *,
     selected: str | None = None,
     plain_art: bool = False,
+    creative: bool = False,
 ) -> dict:
     has_media = any(isinstance(m["content"], list) for m in messages)
     timeout = aiohttp.ClientTimeout(total=DEEP_TIMEOUT if deep else TIMEOUT)
-    if art:  # в потоке важна не общая длина, а пауза между кусками
-        timeout = aiohttp.ClientTimeout(total=160, sock_read=75)
+    if art or creative:
+        timeout = aiohttp.ClientTimeout(total=230, sock_connect=20, sock_read=200)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for number, (key, url, model) in enumerate(PROVIDERS, 1):
@@ -1191,36 +1195,48 @@ async def complete(
                 if selected and not art:
                     model = selected
                 if art and number == 1:
-                    model = ART_MODEL or DEEP_MODEL
+                    model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
                 if has_media and VISION_MODEL:
                     model = VISION_MODEL
                 plain = {"model": model, "messages": messages}
-                full = {
-                    **plain,
-                    "temperature": TEMPERATURE,
-                    "reasoning_effort": ART_EFFORT if art else "high" if deep else "low",
-                }
-                tries = [full, plain]
-                if art:
-                    tries = [
-                        {**full, "max_tokens": ART_MAX_TOKENS, "stream": True},
-                        {**plain, "max_tokens": ART_MAX_TOKENS, "stream": True},
-                        plain,
-                    ]
-                if plain_art:
-                    tries = [plain]
-                if tools:
-                    extra = {"tools": tools, "tool_choice": "auto"}
-                    tries = [{**full, **extra}, {**plain, **extra}, plain]
+                if art or creative:
+                    tries = production.production_payloads(
+                        plain, tools, art and not plain_art, ART_MAX_TOKENS if art else None
+                    )
+                else:
+                    full = {**plain, "temperature": TEMPERATURE, "reasoning_effort": "high" if deep else "low"}
+                    tries = [full, plain]
+                    if tools:
+                        extra = {"tools": tools, "tool_choice": "auto"}
+                        tries = [{**full, **extra}, {**plain, **extra}, plain]
+                skip = set()
                 for payload in tries:  # не все серверы принимают все параметры
+                    if skip.intersection(payload):
+                        continue
                     async with session.post(
                         url, json=payload, headers={"Authorization": f"Bearer {key}"}
                     ) as resp:
                         status = resp.status
                         if status == 200:
                             reply = await read_reply(resp)
+                            if art or creative:
+                                log.info(
+                                    "Модель %s приняла effort=%s",
+                                    model,
+                                    payload.get("reasoning_effort", "default"),
+                                )
                         else:
-                            log.warning("Ключ %s: HTTP %s %s", number, status, (await resp.text())[:300])
+                            detail = (await resp.text())[:600].lower()
+                            log.warning("Ключ %s: HTTP %s", number, status)
+                            if status in (400, 422) and (art or creative):
+                                if re.search(r"content_filter|moderation|safety policy", detail):
+                                    raise ApiError("Фильтр модели отклонил запрос.", status)
+                                if "reasoning_effort" not in detail:
+                                    skip.update(
+                                        k
+                                        for k in ("tools", "stream", "max_tokens")
+                                        if k in detail and k in payload
+                                    )
                     if status not in (400, 422):
                         break
                 if status in (502, 503, 504, 524) and number < len(PROVIDERS):
@@ -1245,12 +1261,18 @@ def clean(text: str | None) -> str:
 
 
 async def ask(
-    prompt: str, deep: bool = False, system: str | None = None, *, selected: str | None = None
+    prompt: str,
+    deep: bool = False,
+    system: str | None = None,
+    *,
+    selected: str | None = None,
+    creative: bool = False,
 ) -> str:
     reply = await complete(
         [{"role": "system", "content": system or SYSTEM}, {"role": "user", "content": prompt}],
         deep,
         selected=selected,
+        creative=creative,
     )
     text = clean(reply.get("content"))
     if not text:
@@ -1543,10 +1565,11 @@ async def art_once(
             raise
         text = ""
     if not text and not previous:
-        log.warning("Нет кода сцены, повтор без потока и дополнительных параметров")
+        log.warning("Нет кода сцены, повтор без потока")
         text = clean((await complete(messages, art=True, plain_art=True)).get("content"))
     if not text:
-        raise ApiError("Модель не прислала код сцены. Проверь ART_MODEL или DEEP_MODEL на хостинге.")
+        model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
+        raise ApiError(f"Не получил код сцены от {model}. Проверь модель для генерации в /adx_model.")
     return text
 
 
@@ -2067,7 +2090,9 @@ def model_menu(chat):
         rows.append(pending)
     title = current or f"{MODEL} (по умолчанию)"
     return (
-        f"Модель ответов в этом чате — {title}\nВыбор действует со следующего запроса.",
+        f"Модель ответов в этом чате — {title}\nМодель для сцен — {ART_MODEL or current or DEEP_MODEL}"
+        + (" (задана в ART_MODEL)" if ART_MODEL else "")
+        + "\nВыбор действует со следующего запроса.",
         InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
@@ -3074,7 +3099,42 @@ def tool_calls(reply: dict) -> list[tuple[str, dict]]:
     return calls[:3]
 
 
-async def run_tool(name: str, args: dict, request: str, message: Message, files: list, folder: str) -> None:
+async def run_tools(calls, request, message, files, folder):
+    if len(calls) == 1:
+        await run_tool(*calls[0], request, message, files, folder)
+        return
+
+    # Each tool writes fixed filenames. Isolate outputs and keep dependent calls together.
+    async def execute(index, name, args, edit):
+        target = os.path.join(folder, f"tool-{index}")
+        os.makedirs(target, exist_ok=True)
+        if edit is not None:
+            await run_tool(name, args, request, message, files, target, post_edit=edit)
+        else:
+            await run_tool(name, args, request, message, files, target)
+
+    pending = []
+    i = 0
+    while i < len(calls):
+        name, args = calls[i]
+        edit = None
+        if name == "animate" and i + 1 < len(calls) and calls[i + 1][0] == "make_edit":
+            edit = calls[i + 1][1]
+            i += 1
+        # Revisions and repeated tools can read state written by the preceding call.
+        if pending and (args.get("edit") or pending[0][1] == name):
+            await production.together(*(execute(*item) for item in pending))
+            pending.clear()
+        pending.append((i, name, args, edit))
+        if len(pending) == 2 or i == len(calls) - 1:
+            await production.together(*(execute(*item) for item in pending))
+            pending.clear()
+        i += 1
+
+
+async def run_tool(
+    name: str, args: dict, request: str, message: Message, files: list, folder: str, *, post_edit=None
+) -> None:
     if (
         name in ("timeline", "make_edit", "edit_video", "animate", "compose")
         and "output" not in args
@@ -3137,7 +3197,18 @@ async def run_tool(name: str, args: dict, request: str, message: Message, files:
         source = last_art.get(key) if args.get("edit") else None
         opts = {k: args[k] for k in ("format", "duration", "particles") if k in args}
         task = f"{request[:1500]}\n{description}\nПараметры сцены: {json.dumps(opts, ensure_ascii=False)}"
-        path, last_art[key] = await make_animation(task, folder, source, request[:1500], opts)
+        if scene3d.REQUEST.search(request) and not source:
+            job = JOBS.get(user_key(message)) or Job()
+            plan, result = await quick_render(job, request[:1500] + "\n" + description, "video", folder)
+            path = result["path"]
+            opts["format"] = plan["format"]
+        else:
+            path, last_art[key] = await make_animation(task, folder, source, request[:1500], opts)
+        if post_edit is not None:
+            post_edit.setdefault("format", opts.get("format", "horizontal"))
+            generated = [("video", path, None)]
+            await run_tool("make_edit", post_edit, request, message, generated, folder)
+            return
         await reply_video(path, args.get("output") == "gif")
     else:
         task = f"Просьба: {request[:1500]}\nОписание: {description}"
@@ -3276,7 +3347,7 @@ async def studio_render(message, bot, project, request, command, job):
             files,
             folder,
             meta,
-            complete,
+            partial(complete, creative=True, selected=reply_model(message.chat.id)),
             bool(VISION_MODEL),
             transcribe,
             int(os.getenv("STUDIO_CALLS") or 14),
@@ -3292,7 +3363,7 @@ async def studio_render(message, bot, project, request, command, job):
             quick.intent(request) if not old and not files and project["mode"] in ("NORMAL", "FAST") else None
         )
         result = None
-        if kind:
+        if kind and not (kind == "video" and production.post_requested(request)):
             plan, result = await quick_render(
                 job, request, kind, folder, opts["preview"], project["mode"] == "FAST"
             )
@@ -3460,6 +3531,7 @@ async def studio_command(message: Message, bot: Bot):
     busy.add(uid)
     status = updater = None
     job = JOBS[key] = Job()
+    model_token = ART_SELECTION.set(reply_model(message.chat.id))
     try:
         async with asyncio.timeout_at(job.started + QUICK_SECONDS):
             status = await message.reply(job.status)
@@ -3511,6 +3583,7 @@ async def studio_command(message: Message, bot: Bot):
         log.exception("Ошибка студии")
         await message.reply("Проверь параметры проекта. Предыдущая версия сохранена.")
     finally:
+        ART_SELECTION.reset(model_token)
         JOBS.pop(key, None)
         busy.discard(uid)
         await clear_status(status, updater)
@@ -3526,7 +3599,13 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     kind = "normal"
     if group and (media_of(message) or media_of(reply)) and MEMBER_REQUEST.fullmatch(request.strip()):
         kind = "members"
-    elif group and not montage and not media_of(message) and not media_of(reply):
+    elif (
+        group
+        and not montage
+        and not production.creative(request)
+        and not media_of(message)
+        and not media_of(reply)
+    ):
         kind = await request_kind(request, selected)
     if kind == "stats":
         await send(message, stats_answer(message, request))
@@ -3590,6 +3669,11 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
             deep,
             TOOLS,
             selected=selected,
+            creative=bool(
+                montage
+                or production.creative(request)
+                or (files and WANTS.search(request) and production.CREATE_CODE.search(request))
+            ),
         )
 
     try:
@@ -3612,7 +3696,12 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     if not calls and (WANTS.search(request) or (files and not answer)):
         try:
             choice = parse_json(
-                await ask(f"Файлов: {[f[0] for f in files]}. Просьба: {request[:1500]}", system=ROUTER)
+                await ask(
+                    f"Файлов: {[f[0] for f in files]}. Просьба: {request[:1500]}",
+                    system=ROUTER,
+                    creative=True,
+                    selected=selected,
+                )
             )
             calls = tool_calls(
                 {"tool_calls": [{"function": {"name": choice.get("tool"), "arguments": choice.get("args")}}]}
@@ -3622,8 +3711,7 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     if not calls and montage:
         calls = [("make_edit", local_edit(request, files))]
     if calls:
-        for name, args in calls:
-            await run_tool(name, args, request, message, files, folder)
+        await run_tools(calls, request, message, files, folder)
         said = "Готовый файл отправлен в чат."
         said += "".join(f" {n}: {json.dumps(a, ensure_ascii=False)[:1200]}" for n, a in calls)
     else:
@@ -3654,12 +3742,19 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
         demo = scene3d.demo(request)
         preset = scene3d.plan(demo, kind, fmt, seconds) if demo else None
     else:
-        preset = drive.match(request, seconds, kind, fmt)
+        preset = None
+    editing = (
+        kind == "video" and production.post_requested(request) and not production.separate_outputs(request)
+    )
+    if editing:
+        system += " Второй агент смонтирует твой ролик. Создай весь исходный видеоряд с нужным действием. Не встраивай титры, монтажные фильтры и переходы."
     source_format = "JSON объекта world3d" if is3d else "SVG"
     # Time spent in the queue and on optional photo generation is already on the clock.
     loop = asyncio.get_running_loop()
     deadline = job.started + QUICK_SECONDS
     reserve = 25 if kind == "png" else min(280, 45 + seconds * (5 if preview or fast else 17))
+    if editing:
+        reserve += 35
     best = None
     previous, feedback, images = None, "", None
     last_error = ""
@@ -3675,6 +3770,8 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                     job.status = (
                         "Уточняю детали и движение" if attempt else "Строю 3D-сцену" if is3d else "Рисую сцену"
                     )
+                    if editing and not attempt:
+                        job.status += " · монтажёр готовит план"
                     answer = await art_once(system, request[:3000], previous, feedback, images)
                     if best and answer.strip().upper() == "OK":
                         break
@@ -3742,6 +3839,39 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
     return plan, result
 
 
+async def plan_edit(request, fmt, seconds):
+    try:
+        async with asyncio.timeout(150):
+            raw = await ask(
+                f"Длительность {seconds} с, формат {fmt}. Запрос пользователя: {request[:3000]}",
+                system=production.EDIT_PROMPT,
+                selected=ART_SELECTION.get(),
+                creative=True,
+            )
+        return production.edit_options(parse_json(raw), fmt, seconds)
+    except (ApiError, TimeoutError, ValueError, RecursionError) as exc:
+        log.warning("План монтажа не получен (%s)", type(exc).__name__)
+        return None
+
+
+async def produce_clip(job, request, folder):
+    fmt, _ = quick.prompt(request, "video")
+    (plan, result), edit = await production.together(
+        quick_render(job, request, "video", folder),
+        plan_edit(request, fmt, quick.duration(request)),
+    )
+    if edit is not None:
+        job.status = "Монтирую созданный ролик"
+        try:
+            async with asyncio.timeout_at(job.started + QUICK_SECONDS - 15):
+                target = await make_edit(edit, [("video", result["path"], None)], folder)
+                await asyncio.to_thread(video_info, target)
+            return plan, {**result, "path": target}
+        except (ApiError, TimeoutError, OSError) as exc:
+            log.warning("Монтаж не завершён (%s)", type(exc).__name__)
+    return plan, {**result, "caption": "Сцену создал, но монтаж не завершился. Отправляю исходный ролик."}
+
+
 async def quick_send(message, request, kind, folder, job, *, force_photo=False):
     if force_photo and TOOKEN_IMAGE_MODEL and STYLE_HINT.search(request) and not NO_REF.search(request):
         raise ApiError("Ответь на фото с примером стиля и повтори запрос.")
@@ -3763,7 +3893,10 @@ async def quick_send(message, request, kind, folder, job, *, force_photo=False):
                 BufferedInputFile(picture, "image.png" if TOOKEN_IMAGE_MODEL else "image.jpg")
             )
             return
-    plan, result = await quick_render(job, request, kind, folder)
+    if kind == "video" and production.post_requested(request):
+        plan, result = await produce_clip(job, request, folder)
+    else:
+        plan, result = await quick_render(job, request, kind, folder)
     job.status = "Отправляю файл"
     if kind == "png":
         last_art[art_key(message, "svg")] = plan["layers"][0]["svg"]
@@ -3779,7 +3912,10 @@ async def quick_send(message, request, kind, folder, job, *, force_photo=False):
         if kind == "gif":
             await message.reply_animation(data)
         else:
-            await send_mp4(message, result["path"], data)
+            caption = result.get("caption")
+            if scene3d.DEMO.fullmatch(request.strip()):
+                caption = "Демонстрация встроенной 3D-сцены с маяком."
+            await send_mp4(message, result["path"], data, caption=caption)
 
 
 STYLE_HINT = re.compile(
@@ -3812,10 +3948,12 @@ async def photo_brief(request, has_photo, job=None):
     mode = "edit" if has_photo else "new"
     prompt = request
     try:
-        async with asyncio.timeout(35):
+        async with asyncio.timeout(90):
             raw = await ask(
                 json.dumps({"photo_available": has_photo, "request": request[:5000]}, ensure_ascii=False),
                 system=PHOTO_PLANNER,
+                creative=True,
+                selected=ART_SELECTION.get(),
             )
         plan = parse_json(raw)
         if isinstance(plan.get("prompt"), str) and 0 < len(plan["prompt"].strip()) <= 6000:
@@ -3899,7 +4037,7 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
     kind = "png" if force_photo else None
     if (
         not force_photo
-        and (not deep or scene3d.REQUEST.search(request))
+        and (not deep or quick.MOVIE.search(request))
         and not media_of(message)
         and not media_of(message.reply_to_message)
     ):
@@ -3912,10 +4050,15 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
             kind = None
     busy.add(user_id)
     job = JOBS[key] = Job()
+    model_token = ART_SELECTION.set(reply_model(message.chat.id))
     status = updater = None
     try:
         job.deadline = asyncio.timeout(
-            QUICK_SECONDS if source or kind or WANTS.search(request) else 150 if not deep else 300
+            QUICK_SECONDS
+            if source or kind or WANTS.search(request) or production.creative(request)
+            else 150
+            if not deep
+            else 300
         )
         async with job.deadline:
             status = await message.reply(job.status)
@@ -3941,6 +4084,7 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
         log.exception("Ошибка обработки")
         await message.reply("Не получилось завершить этап «" + job.status + "».")
     finally:
+        ART_SELECTION.reset(model_token)
         JOBS.pop(key, None)
         busy.discard(user_id)
         await clear_status(status, updater)
@@ -3968,17 +4112,21 @@ CF_ACCOUNT = os.getenv("CF_ACCOUNT_ID")
 PHOTO_CMD = re.compile(r"^/фото(?:@(\w+))?(?:\s+(.*))?$", re.I | re.S)
 
 
-async def tooken_image(prompt: str, source=None, mime="image/jpeg") -> bytes:
+async def tooken_image(prompt: str, source=None, mime="image/jpeg", *, high_quality=True) -> bytes:
     key = next((k for k, _, _ in PROVIDERS if k.startswith("tc_live_")), None)
     if not key:
         raise ApiError("Не найден ключ Tooken среди ключей бота.")
     endpoint = "generations"
     payload = {"json": {"model": TOOKEN_IMAGE_MODEL, "prompt": prompt}}
+    if high_quality:
+        payload["json"]["quality"] = "high"
     if source is not None:
         endpoint = "edits"
         form = aiohttp.FormData()
         form.add_field("model", TOOKEN_IMAGE_MODEL)
         form.add_field("prompt", prompt)
+        if high_quality:
+            form.add_field("quality", "high")
         form.add_field("image", source, filename="source." + mime.split("/")[-1], content_type=mime)
         payload = {"data": form}
     try:
@@ -3990,6 +4138,11 @@ async def tooken_image(prompt: str, source=None, mime="image/jpeg") -> bytes:
                 allow_redirects=False,
             ) as resp:
                 if resp.status != 200:
+                    if high_quality and resp.status in (400, 422) and "quality" in (await resp.text()).lower():
+                        if source is not None:
+                            with open(source.name, "rb") as reopened:
+                                return await tooken_image(prompt, reopened, mime, high_quality=False)
+                        return await tooken_image(prompt, high_quality=False)
                     raise ApiError(f"Tooken Image вернул HTTP {resp.status}. Проверь доступ к модели и баланс.")
                 result = await resp.json()
                 image = base64.b64decode(result["data"][0]["b64_json"], validate=True)

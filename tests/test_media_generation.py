@@ -75,7 +75,11 @@ class Generation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(probe(out["path"])["duration"], 4)
         first, second = [c.kwargs["json"] for c in post.call_args_list]
         self.assertTrue(first["stream"])
-        self.assertEqual(second, dict(model=first["model"], messages=first["messages"]))
+        self.assertNotIn("stream", second)
+        self.assertEqual(second["model"], first["model"])
+        self.assertEqual(second["messages"], first["messages"])
+        self.assertEqual(first["reasoning_effort"], second["reasoning_effort"])
+        self.assertIn(first["reasoning_effort"], ("max", "xhigh"))
 
     async def test_retry_limit_and_filter(self):
         post = self.api(dict(message=dict(content=" ")), dict(message=dict(content="<think>hidden")))

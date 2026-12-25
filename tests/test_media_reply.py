@@ -63,8 +63,9 @@ class MediaReply(unittest.IsolatedAsyncioTestCase):
             form = post.call_args.kwargs["data"]()
             self.assertEqual(
                 [part[0].headers["Content-Disposition"].split(chr(34))[1] for part in form._parts],
-                ["model", "prompt", "image"],
+                ["model", "prompt", "quality", "image"],
             )
+            self.assertEqual(form._parts[2][0]._value, b"high")
             self.assertIn(request, form._parts[1][0]._value.decode())
 
             planner.side_effect = None

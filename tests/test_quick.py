@@ -5,7 +5,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from editor import drive
 from editor.jobs import Job
 from editor.legacy import ApiError
 from editor.media import Reader, probe
@@ -31,14 +30,6 @@ class Fast(unittest.IsolatedAsyncioTestCase):
             reply_photo=AsyncMock(),
         )
 
-    def test_template_scope(self):
-        self.assertIsNone(drive.match(REQ + " по Марсу", 4, "video", "horizontal"))
-        self.assertIsNone(drive.match(REQ, 4, "video", "vertical"))
-        self.assertIsNone(drive.match(REQ, 4, "png", "horizontal"))
-        p = drive.match("видео кот едет на синей машине 3с без звука", 3, "video", "horizontal")
-        self.assertEqual(p["audio"], [])
-        self.assertIn("#247acf", next(o["svg"] for o in p["layers"] if o["id"] == "body"))
-
     def test_wheel_follows_parent(self):
         art = SVG.replace(
             '<circle cx="90" cy="300" r="21"/>',
@@ -53,24 +44,19 @@ class Fast(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(parent["keys"][0]["x"] - parent["x"], 350 / 800)
         self.assertEqual(wheel["keys"][0]["x"], wheel["ax"])
 
-    async def test_drive(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(self.bot, "art_once", AsyncMock()) as ai:
-            plan, out = await self.bot.quick_render(Job(), REQ, "video", folder, preview=True)
-            ai.assert_not_awaited()
-            self.assertEqual(out["warnings"], [])
-            self.assertEqual(plan["fps"], 30)
-            self.assertEqual(out["frames"], 60)
-            self.assertEqual(probe(out["path"])["duration"], 4)
-
-    async def test_catrabbit(self):
-        req = "зделай 2д видео кодом 4секунды котокроль едет на машине"
-        self.assertEqual(intent(req), "video")
-        self.assertIsNone(drive.match(req + " по лесу", 4, "video", "horizontal"))
-        with tempfile.TemporaryDirectory() as folder, patch.object(self.bot, "art_once", AsyncMock()) as ai:
-            p, out = await self.bot.quick_render(Job(), req, "video", folder, preview=True)
-            ai.assert_not_awaited()
-            self.assertEqual(probe(out["path"])["duration"], 4)
-            self.assertIn("#f19bad", next(o["svg"] for o in p["layers"] if o["id"] == "head"))
+    async def test_no_automatic_drive_template(self):
+        for req in (REQ, "зделай 2д видео кодом 4секунды котокроль едет на машине"):
+            self.assertEqual(intent(req), "video")
+            with (
+                tempfile.TemporaryDirectory() as folder,
+                patch.object(self.bot, "VISION_MODEL", None),
+                patch.object(self.bot, "art_once", AsyncMock(return_value=SVG)) as ai,
+            ):
+                plan, out = await self.bot.quick_render(Job(), req, "video", folder, preview=True)
+                self.assertEqual(ai.await_args_list[0].args[1], req)
+                self.assertEqual(plan["fps"], 30)
+                self.assertEqual(out["frames"], 60)
+                self.assertEqual(probe(out["path"])["duration"], 4)
 
     async def test_timeout_retry(self):
         with patch.object(

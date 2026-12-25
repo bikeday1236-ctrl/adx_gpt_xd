@@ -1,11 +1,18 @@
 """Представление и маршрутизация действий студии."""
 
 import asyncio
+import math
 import os
+import subprocess
 from importlib.util import find_spec
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    BufferedInputFile,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 
 from .legacy import ApiError, ffmpeg_path
 from .project import MODES
@@ -82,6 +89,50 @@ def controls(uid, quality=False):
     )
 
 
+def video_info(path):
+    from .media import INPUT, ff, probe
+
+    try:
+        info = probe(path)
+        seconds = info.get("video_duration") or info["duration"]
+        if not math.isfinite(seconds) or seconds <= 0 or min(info["width"], info["height"]) <= 0:
+            raise ValueError("Empty video")
+        cover = ff(
+            *INPUT,
+            "-i",
+            path,
+            "-ss",
+            min(0.6, seconds * 0.2) if seconds >= 0.5 else 0,
+            "-frames:v",
+            1,
+            "-vf",
+            "scale=320:320:force_original_aspect_ratio=decrease",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            4,
+            "-f",
+            "image2pipe",
+            "pipe:1",
+            timeout=15,
+        )
+        if not cover:
+            raise ValueError("No frame")
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ApiError("Не удалось прочитать кадр или длительность готового видео. Файл не отправлен.") from exc
+    opts = dict(
+        width=info["width"], height=info["height"], duration=max(1, round(seconds)), supports_streaming=True
+    )
+    if len(cover) < 200000:
+        opts["thumbnail"] = BufferedInputFile(cover, "cover.jpg")
+    return opts
+
+
+async def send_mp4(message, path, data, **opts):
+    metadata = await asyncio.to_thread(video_info, path)
+    await message.reply_video(data, **metadata, **opts)
+
+
 async def deliver(message, path, preview, notes, document=False):
     if os.path.getsize(path) > 49_000_000:
         raise ApiError("Результат больше 49 МБ. Выбери HD или сократи проект.")
@@ -96,7 +147,7 @@ async def deliver(message, path, preview, notes, document=False):
     elif ext == ".gif":
         await message.reply_animation(data, **opts)
     else:
-        await message.reply_video(data, **opts, supports_streaming=True)
+        await send_mp4(message, path, data, **opts)
 
 
 def diagnostics(has_api, has_vision):

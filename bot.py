@@ -56,7 +56,14 @@ from editor.legacy import (
 from editor.project import LIMIT, MODES, normalize
 from editor.store import Store, commit, step
 from editor.telegram import HELP as STUDIO_HELP
-from editor.telegram import clear_status, controls, deliver, diagnostics, update_status
+from editor.telegram import (
+    clear_status,
+    controls,
+    deliver,
+    diagnostics,
+    send_mp4,
+    update_status,
+)
 
 CF_TOKEN = (os.getenv("CF_API_TOKEN") or "").strip()
 TOOKEN_IMAGE_MODEL = CF_TOKEN if CF_TOKEN == "gpt-image-2.5-sunburst" else None
@@ -2527,7 +2534,7 @@ async def run_tool(name: str, args: dict, request: str, message: Message, files:
                 f.read(),
                 ("animation.gif" if path.endswith(".gif") else "animation.mp4") if gif else "video.mp4",
             )
-        await (message.reply_animation(data) if gif else message.reply_video(data))
+        await (message.reply_animation(data) if gif else send_mp4(message, path, data))
 
     description = str(args.get("description") or request)[:3000]
     if name == "timeline":
@@ -2704,7 +2711,7 @@ async def deliver_project(m, path, preview=False):
     elif ext == ".gif":
         await m.reply_animation(data, caption=caption)
     else:
-        await m.reply_video(data, caption=caption, supports_streaming=True)
+        await send_mp4(m, path, data, caption=caption)
 
 
 async def studio_render(message, bot, project, request, command, job):
@@ -3182,7 +3189,56 @@ async def quick_send(message, request, kind, folder, job):
         if kind == "gif":
             await message.reply_animation(data)
         else:
-            await message.reply_video(data, supports_streaming=True)
+            await send_mp4(message, result["path"], data)
+
+
+def photo_edit_source(message, request, force_photo):
+    if not TOOKEN_IMAGE_MODEL or quick.MOVIE.search(request):
+        return None
+    if not force_photo and not re.match(
+        r"^\s*(?:(?:пожалуйста|пж|можешь|мне)[ ,]+)*(?:перекрась|покрась|измени|поменяй|замени|перерисуй|"
+        r"дорисуй|добавь|отредактируй|зміни|перефарбуй|recolor|change)\b",
+        request,
+        re.I,
+    ):
+        if not re.search(
+            r"\b(?:[сз][дл]елай|зроби|make)\b.*\b(?:черн|чёрн|бел|син|зел[её]н|красн|ж[её]лт|фиолетов|розов|серым|т[её]мн|светл|цвет|фон|фото|картин|изображен|black|white|blue|red)\w*",
+            request,
+            re.I,
+        ):
+            return None
+    if re.search(
+        r"\b(?:эдит|едит|монтаж|коллаж|код|svg|текстом|описание|разбор|промп?т|стикерпак|контраст|яркость|субтитры)\b",
+        request,
+        re.I,
+    ):
+        return None
+    items = media_of(message) + media_of(getattr(message, "reply_to_message", None))
+    if len(items) == 1 and items[0][0] == "photo":
+        return items[0]
+    return None
+
+
+async def edit_tooken_photo(message, bot, folder, job, source, request):
+    job.status = "Загружаю исходное фото"
+    _, path, obj = (await download([source], bot, folder))[0]
+    mime = getattr(obj, "mime_type", None) or "image/jpeg"
+    job.status = "Редактирую фото"
+    prompt = (
+        "Измени приложенное изображение по просьбе пользователя. Сохрани остальные детали, стиль и композицию. "
+        + request
+    )
+    with open(path, "rb") as file:
+        picture = await tooken_image(prompt, file, mime)
+    job.status = "Отправляю результат"
+    result = BufferedInputFile(picture, "edited.png")
+    if re.search(r"прозрачн|без фон|\bpng\b", request, re.I):
+        await message.reply_document(result)
+    else:
+        try:
+            await message.reply_photo(result)
+        except TelegramBadRequest:
+            await message.reply_document(BufferedInputFile(picture, "edited.png"))
 
 
 async def handle(message: Message, request: str, bot: Bot, deep: bool = False, force_photo=False) -> None:
@@ -3191,6 +3247,7 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
         await message.reply("Подожди, я ещё занят. /stop — остановить.")
         return
     key = user_key(message)
+    source = photo_edit_source(message, request, force_photo)
     kind = "png" if force_photo else None
     if not force_photo and not deep and not media_of(message) and not media_of(message.reply_to_message):
         kind = quick.intent(request)
@@ -3203,13 +3260,15 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
     status = updater = None
     try:
         async with asyncio.timeout(
-            QUICK_SECONDS if kind or WANTS.search(request) else 150 if not deep else 300
+            QUICK_SECONDS if source or kind or WANTS.search(request) else 150 if not deep else 300
         ):
             status = await message.reply(job.status)
             updater = asyncio.create_task(update_status(status, job))
             async with semaphore:
                 with tempfile.TemporaryDirectory() as folder:
-                    if kind:
+                    if source:
+                        await edit_tooken_photo(message, bot, folder, job, source, request)
+                    elif kind:
                         await quick_send(message, request, kind, folder, job)
                     else:
                         job.status = "Обрабатываю запрос"
@@ -3253,16 +3312,25 @@ CF_ACCOUNT = os.getenv("CF_ACCOUNT_ID")
 PHOTO_CMD = re.compile(r"^/(?:фото|photo)(?:@(\w+))?(?:\s+(.*))?$", re.I | re.S)
 
 
-async def tooken_image(prompt: str) -> bytes:
+async def tooken_image(prompt: str, source=None, mime="image/jpeg") -> bytes:
     key = next((k for k, _, _ in PROVIDERS if k.startswith("tc_live_")), None)
     if not key:
         raise ApiError("Не найден ключ Tooken среди ключей бота.")
+    endpoint = "generations"
+    payload = {"json": {"model": TOOKEN_IMAGE_MODEL, "prompt": prompt}}
+    if source is not None:
+        endpoint = "edits"
+        form = aiohttp.FormData()
+        form.add_field("model", TOOKEN_IMAGE_MODEL)
+        form.add_field("prompt", prompt)
+        form.add_field("image", source, filename="source." + mime.split("/")[-1], content_type=mime)
+        payload = {"data": form}
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=QUICK_SECONDS)) as session:
             async with session.post(
-                "https://tooken.club/v1/images/generations",
+                f"https://tooken.club/v1/images/{endpoint}",
                 headers={"Authorization": f"Bearer {key}"},
-                json={"model": TOOKEN_IMAGE_MODEL, "prompt": prompt},
+                **payload,
                 allow_redirects=False,
             ) as resp:
                 if resp.status != 200:

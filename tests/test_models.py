@@ -66,6 +66,16 @@ class Models(unittest.IsolatedAsyncioTestCase):
         ):
             await b.choose_model(msg, api)
             self.assertIsNone(b.reply_model(-1))
+            api.get_chat_member.reset_mock()
+            special = msg.from_user.model_copy(update={"username": "Ax1zr"})
+            await b.choose_model(msg.model_copy(update={"from_user": special}), api)
+            self.assertEqual(b.reply_model(-1), "gpt-6.3-astra")
+            cb.from_user = special.model_copy(update={"username": "AX1ZR"})
+            await b.model_button(cb, api)
+            self.assertEqual(b.reply_model(-1), "claude-opus-5-6")
+            api.get_chat_member.assert_not_awaited()
+            cb.from_user = msg.from_user
+            edit.reset_mock()
             api.get_chat_member.return_value.status = "administrator"
             await b.choose_model(msg, api)
             self.assertEqual(b.reply_model(-1), "gpt-6.3-astra")

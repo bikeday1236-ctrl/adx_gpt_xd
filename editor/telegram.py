@@ -1,8 +1,10 @@
 """Представление и маршрутизация действий студии."""
 
+import asyncio
 import os
 from importlib.util import find_spec
 
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from .legacy import ApiError, ffmpeg_path
@@ -22,10 +24,49 @@ HELP = (
 )
 
 
-def controls(uid, running=False, quality=False):
-    if running:
-        rows = [[("Прогресс", "progress"), ("Остановить", "stop")]]
-    elif quality:
+async def update_status(message, job, interval=1.2):
+    """Keep one edit in flight and coalesce rapid render ticks into the newest value."""
+    loop = asyncio.get_running_loop()
+    next_edit = loop.time()
+    shown = message.text
+    while True:
+        await job.changed.wait()
+        if next_edit > loop.time():
+            await asyncio.sleep(next_edit - loop.time())
+        job.changed.clear()
+        current = job.status
+        if current == shown:
+            continue
+        try:
+            await message.edit_text(current)
+        except TelegramRetryAfter as exc:
+            next_edit = loop.time() + exc.retry_after
+            job.changed.set()
+            continue
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in exc.message.lower():
+                return
+        except (TelegramAPIError, TimeoutError):
+            # A failed edit must never abort the render or create a second message.
+            next_edit = loop.time() + 5
+            continue
+        shown = current
+        next_edit = loop.time() + interval
+
+
+async def clear_status(message, updater):
+    if updater is not None:
+        updater.cancel()
+        await asyncio.gather(updater, return_exceptions=True)
+    if message is not None:
+        try:
+            await message.delete()
+        except (TelegramAPIError, TimeoutError):
+            pass
+
+
+def controls(uid, quality=False):
+    if quality:
         rows = [[(k, "quality " + k) for k in MODES]]
     else:
         rows = [

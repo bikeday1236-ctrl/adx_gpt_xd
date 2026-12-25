@@ -14,8 +14,19 @@ class Job:
     def __init__(self):
         self.started = asyncio.get_running_loop().time()
         self.task = asyncio.current_task()
-        self.status = "В очереди"
+        self.changed = asyncio.Event()
+        self._status = "В очереди"
         self.cancelled = False
+
+    @property
+    def status(self):
+        return self._status
+
+    @status.setter
+    def status(self, value):
+        if value != self._status:
+            self._status = value
+            self.changed.set()
 
     def stop(self):
         self.cancelled = True
@@ -26,7 +37,7 @@ class Job:
         self.status = "Ожидание свободного обработчика"
         async with media_lock:
             self.status = {
-                "render": "Рендер",
+                "render": "Проверяю кадры" if kwargs.get("options", {}).get("times") else "Рендер",
                 "inspect": "Чтение файлов",
                 "analyze": "Анализ звука и движения",
                 "frames": "Просмотр исходника",

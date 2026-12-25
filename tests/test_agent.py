@@ -12,6 +12,7 @@ from editor.jobs import Job
 from editor.legacy import ApiError
 from editor.project import normalize
 from editor.store import Store
+from editor.telegram import clear_status, update_status
 
 
 def fn(name, **args):
@@ -89,11 +90,39 @@ class Agent(unittest.IsolatedAsyncioTestCase):
 
 
 class Telegram(unittest.IsolatedAsyncioTestCase):
+    async def test_live_progress(self):
+        message = AsyncMock()
+        job = Job()
+        message.text = job.status
+        seen = asyncio.Queue()
+        message.edit_text.side_effect = seen.put
+        updater = asyncio.create_task(update_status(message, job, interval=0.01))
+        try:
+            job.status = "Рисую сцену"
+            self.assertEqual(await asyncio.wait_for(seen.get(), 1), job.status)
+            for i in range(51):
+                job.status = f"Рендер · {i}%"
+            self.assertEqual(await asyncio.wait_for(seen.get(), 1), "Рендер · 50%")
+            job.status = "Рендер · 50%"
+            self.assertFalse(job.changed.is_set())
+            job.status = "Отправляю файл"
+        finally:
+            await clear_status(message, updater)
+        self.assertTrue(updater.done())
+        self.assertEqual(message.edit_text.await_count, 2)
+        message.delete.assert_awaited_once()
+
     async def test_dispatch(self):
         with patch.dict(os.environ, {"STUDIO_DB": ":memory:", "HISTORY_DB": ":memory:"}):
             import bot
         from aiogram import Bot
-        from aiogram.methods import AnswerCallbackQuery, SendDocument, SendMessage, SendVideo
+        from aiogram.methods import (
+            AnswerCallbackQuery,
+            EditMessageText,
+            SendDocument,
+            SendMessage,
+            SendVideo,
+        )
         from aiogram.types import CallbackQuery, Message, Update
 
         called = []
@@ -131,6 +160,12 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
                         await bot.dp.feed_update(client, Update(update_id=i, message=msg(text)))
                     self.assertTrue(any(isinstance(x, SendVideo) for x in called), str(called[-1]))
                     self.assertTrue(any(isinstance(x, SendDocument) for x in called))
+                    status = [m for m in called if isinstance(m, SendMessage) and m.text == "В очереди"]
+                    self.assertEqual(len(status), 1)
+                    self.assertIsNone(status[0].reply_markup)
+                    edits = [m for m in called if isinstance(m, EditMessageText)]
+                    self.assertTrue(edits)
+                    self.assertTrue(all(m.message_id == 1 and m.reply_markup is None for m in edits))
                     button = CallbackQuery(
                         id="c",
                         from_user=msg("x").from_user,
@@ -138,6 +173,12 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
                         chat_instance="topic",
                         data="es:211:quality FAST",
                     )
+                    for action in ("stop", "progress"):
+                        before = len(called)
+                        stale = button.model_copy(update={"data": "es:211:" + action})
+                        await bot.dp.feed_update(client, Update(update_id=4, callback_query=stale))
+                        self.assertEqual(len(called), before + 1)
+                        self.assertIsInstance(called[-1], AnswerCallbackQuery)
                     await bot.dp.feed_update(client, Update(update_id=5, callback_query=button))
                     self.assertEqual(bot.STORE.load((211, 211, 0))["mode"], "FAST")
                     await bot.dp.feed_update(

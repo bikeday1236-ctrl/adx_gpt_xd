@@ -56,7 +56,7 @@ from editor.legacy import (
 from editor.project import LIMIT, MODES, normalize
 from editor.store import Store, commit, step
 from editor.telegram import HELP as STUDIO_HELP
-from editor.telegram import controls, deliver, diagnostics
+from editor.telegram import clear_status, controls, deliver, diagnostics, update_status
 
 API_URL = os.getenv("API_URL") or "https://uncensoredlabs.dev/v1/chat/completions"
 MODEL = os.getenv("MODEL") or "qwen4-35b-a3b-abliterated"
@@ -2767,6 +2767,9 @@ async def studio_button(callback: CallbackQuery, bot: Bot):
     if not callback.message or not isinstance(callback.message, Message):
         return await callback.answer("Открой /studio ещё раз.")
     _, owner, action = callback.data.split(":", 2)
+    if action in ("progress", "stop"):
+        # Buttons on messages sent before the update must not affect current jobs.
+        return await callback.answer()
     if owner != str(callback.from_user.id):
         return await callback.answer("Кнопка принадлежит автору проекта.", show_alert=True)
     message = callback.message.model_copy(
@@ -2827,7 +2830,7 @@ async def studio_command(message: Message, bot: Bot):
         if command == "stop":
             job.stop()
             return
-        return await message.reply(job.status, reply_markup=controls(uid, running=True))
+        return await message.reply(job.status)
     if uid in busy:
         return await message.reply("Дождись окончания обработки или нажми /stop.")
     if command == "clear":
@@ -2879,13 +2882,15 @@ async def studio_command(message: Message, bot: Bot):
     if len(busy) >= MAX_PARALLEL * 3:
         return await message.reply("Очередь заполнена. Повтори чуть позже.")
     busy.add(uid)
-    status = None
+    status = updater = None
     job = JOBS[key] = Job()
     try:
         async with asyncio.timeout_at(job.started + QUICK_SECONDS):
-            status = await message.reply("Обрабатываю проект…", reply_markup=controls(uid, running=True))
+            status = await message.reply(job.status)
+            updater = asyncio.create_task(update_status(status, job))
         async with asyncio.timeout_at(job.started + QUICK_SECONDS), semaphore:
             if command == "cutout":
+                job.status = "Удаляю фон"
                 items = (
                     media_of(message)
                     or media_of(message.reply_to_message)
@@ -2932,11 +2937,7 @@ async def studio_command(message: Message, bot: Bot):
     finally:
         JOBS.pop(key, None)
         busy.discard(uid)
-        if status:
-            try:
-                await status.delete()
-            except TelegramAPIError:
-                pass
+        await clear_status(status, updater)
 
 
 async def agent(message: Message, request: str, bot: Bot, folder: str, deep: bool) -> None:
@@ -3142,6 +3143,7 @@ async def quick_send(message, request, kind, folder, job):
             if "Фильтр" in str(e):
                 raise
         else:
+            job.status = "Отправляю файл"
             await message.reply_photo(BufferedInputFile(picture, "image.jpg"))
             return
     plan, result = await quick_render(job, request, kind, folder)
@@ -3178,15 +3180,13 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
             kind = None
     busy.add(user_id)
     job = JOBS[key] = Job()
-    status = None
+    status = updater = None
     try:
         async with asyncio.timeout(
             QUICK_SECONDS if kind or WANTS.search(request) else 150 if not deep else 300
         ):
-            status = await message.reply(
-                "Рисую…" if kind == "png" else "Собираю ролик…" if kind else "Обрабатываю…",
-                reply_markup=controls(user_id, running=True),
-            )
+            status = await message.reply(job.status)
+            updater = asyncio.create_task(update_status(status, job))
             async with semaphore:
                 with tempfile.TemporaryDirectory() as folder:
                     if kind:
@@ -3208,11 +3208,7 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
     finally:
         JOBS.pop(key, None)
         busy.discard(user_id)
-        if status:
-            try:
-                await status.delete()
-            except TelegramAPIError:
-                pass
+        await clear_status(status, updater)
 
 
 @dp.message(F.text.regexp(CMD) | F.caption.regexp(CMD))

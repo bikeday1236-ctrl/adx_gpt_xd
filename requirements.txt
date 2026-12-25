@@ -9,3 +9,4 @@ numpy>=1.26,<3
 opencv-python-headless>=4.9,<6
 # Automatic masking only. Can be omitted on a small server using chroma/edge.
 rembg[cpu]>=2.0.67,<3
+ijson>=3.3,<4

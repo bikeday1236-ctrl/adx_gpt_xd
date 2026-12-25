@@ -22,13 +22,16 @@ import time
 import xml.etree.ElementTree as ET
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import aiohttp
+import ijson
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
+from chat_import import ImportIssue, import_group
 from editor import drive, quick
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
@@ -187,6 +190,8 @@ except Exception:
 
 KEEP_DAYS = 7
 db = sqlite3.connect(os.getenv("HISTORY_DB") or "history.db")
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA cache_size=-8192")
 db.execute("CREATE TABLE IF NOT EXISTS log (chat INTEGER, ts REAL, uid INTEGER, name TEXT, text TEXT)")
 db.execute("CREATE INDEX IF NOT EXISTS log_i ON log (chat, ts)")
 # id сообщения нужен для удаления; старая база дополняется сама
@@ -223,6 +228,9 @@ with db:
         "CREATE TABLE IF NOT EXISTS roster (chat INTEGER,uid INTEGER,present INTEGER,ts REAL,PRIMARY KEY(chat,uid))"
     )
     db.execute("DELETE FROM roster WHERE ts < ?", (time.time() - STATS_DAYS * 86400,))
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS forgotten(chat INTEGER, uid INTEGER, until_ts INTEGER, PRIMARY KEY(chat,uid))"
+    )
     db.execute("CREATE TABLE IF NOT EXISTS full_history(chat INTEGER PRIMARY KEY)")
     db.execute(
         "DELETE FROM log WHERE chat NOT IN (SELECT chat FROM full_history) AND ts < ?",
@@ -372,7 +380,8 @@ def message_line(row):
 LOG_COLUMNS = "ts,msg_id,name,text,parent,edited"
 
 
-def history(scope, exclude, since, until, limit, tokens=(), nick="", offset=0, search=False):
+def history(scope, exclude, since, until, limit, tokens=(), nick="", offset=0, search=False, connection=None):
+    conn = connection or db
     where = "chat=? AND topic=? AND msg_id IS NOT ? AND ts>=? AND ts<?"
     values = [*scope, exclude, max(since, history_start(scope[0])), until]
     if nick:
@@ -382,10 +391,10 @@ def history(scope, exclude, since, until, limit, tokens=(), nick="", offset=0, s
         where += " AND lower(text) NOT LIKE '/find%'"
     sql = f"SELECT {LOG_COLUMNS} FROM log WHERE {where} ORDER BY ts DESC,msg_id DESC"
     if not tokens:
-        return db.execute(sql + " LIMIT ? OFFSET ?", (*values, limit, offset)).fetchall()
+        return conn.execute(sql + " LIMIT ? OFFSET ?", (*values, limit, offset)).fetchall()
 
     def ranked():
-        for row in db.execute(sql, values):
+        for row in conn.execute(sql, values):
             if row[3].lower().startswith("/find"):
                 continue
             hay = (row[2] + " " + row[3]).casefold().replace("ё", "е")
@@ -460,15 +469,16 @@ def keywords(request):
     return list(dict.fromkeys(w[:7] for w in words if not w.startswith(stop)))[:6]
 
 
-def memory_block(m, request):
+def memory_block(m, request, connection=None):
+    conn = connection or db
     scope = scope_of(m)
-    row = db.execute(
+    row = conn.execute(
         "SELECT text FROM topic_notes WHERE chat=? AND topic=? AND ts>=?",
         (*scope, time.time() - KEEP_DAYS * 86400),
     ).fetchone()
     terms = keywords(request)
-    relevant = history(scope, m.message_id, 0, time.time() + 60, 32, terms) if terms else []
-    latest = history(scope, m.message_id, 0, time.time() + 60, 100)
+    relevant = history(scope, m.message_id, 0, time.time() + 60, 32, terms, connection=conn) if terms else []
+    latest = history(scope, m.message_id, 0, time.time() + 60, 100, connection=conn)
     selected, budget = {}, 24000
     for r in latest[:6] + relevant + latest[6:]:
         if r[1] in selected:
@@ -484,6 +494,26 @@ def memory_block(m, request):
         + ("Заметка (проверь по сообщениям): " + row[0] + "\n" if row else "")
         + "\n".join(line for _, line in sorted(selected.values()))
     )
+
+
+async def archive_read(chat, fn, *args, **kwargs):
+    # A large archive scan should not stall incoming Telegram messages.
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    if not path:
+        return fn(*args, **kwargs)
+    revision = notes_revision[chat]
+
+    def read():
+        conn = sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)
+        try:
+            return fn(*args, connection=conn, **kwargs)
+        finally:
+            conn.close()
+
+    result = await asyncio.to_thread(read)
+    if revision != notes_revision[chat]:
+        return fn(*args, **kwargs)
+    return result
 
 
 async def update_notes(scope):
@@ -638,7 +668,9 @@ async def find_in_chat(message: Message):
             "В группе напиши /find фраза или /find @ник фраза. Поиск по сохранённой истории темы."
         )
         return
-    rows = history(
+    rows = await archive_read(
+        message.chat.id,
+        history,
         scope_of(message),
         message.message_id,
         0,
@@ -661,15 +693,72 @@ async def find_in_chat(message: Message):
     await message.reply("\n\n".join(lines) or "В доступных сообщениях этой темы совпадений нет.")
 
 
+import_lock = asyncio.Lock()
+
+
+async def load_archive(message, bot):
+    key = user_key(message)
+    chat, uid, _ = key
+    if chat not in archive_chats:
+        return await message.reply("Сначала включи хранение архива командой /history all.")
+    if import_lock.locked() or uid in busy:
+        return await message.reply("Уже идёт обработка. Проверь /progress.")
+    async with import_lock:
+        busy.add(uid)
+        job = JOBS[key] = Job()
+        status = updater = None
+        try:
+            status = await message.reply("Открываю result.json на сервере…")
+            updater = asyncio.create_task(update_status(status, job))
+            counts = await import_group(
+                db,
+                chat,
+                message.chat.type == "supergroup",
+                bool(message.chat.is_forum),
+                bot.id,
+                STATS_DAYS,
+                job,
+            )
+            skip = counts["read"] - counts["added"] - counts["duplicates"]
+            await message.reply(
+                f"Прочитано {counts['read']}. Добавлено {counts['added']}, уже в базе {counts['duplicates']}, пропущено {skip}. "
+                f"Из них без определённой темы {counts['unknown']}. Новые сообщения сохраняются автоматически. Проверь /chatinfo."
+            )
+        except asyncio.CancelledError:
+            if not job.cancelled:
+                raise
+            await message.reply("Импорт остановлен. Уже записанные сообщения сохранены.")
+        except ImportIssue as exc:
+            await message.reply(str(exc))
+        except (
+            ijson.JSONError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            OverflowError,
+            OSError,
+            sqlite3.Error,
+        ) as exc:
+            log.warning("Ошибка импорта %s", type(exc).__name__)
+            await message.reply(
+                "Не удалось завершить импорт. Проверь JSON и место на диске. Повторный импорт пропускает записанные сообщения."
+            )
+        finally:
+            busy.discard(uid)
+            JOBS.pop(key, None)
+            await clear_status(status, updater)
+
+
 @dp.message(Command("history"))
 async def history_settings(message: Message, bot: Bot):
     chat = message.chat.id
     arg = (message.text or "").partition(" ")[2].strip().lower()
     if message.chat.type not in ("group", "supergroup") or not message.from_user or message.sender_chat:
         return await message.reply("Настройка доступна администратору группы от своего имени.")
-    if arg not in ("all", "7"):
+    if arg not in ("all", "7", "import"):
         return await message.reply(
-            "/history all — хранить полученные сообщения без срока. /history 7 — удалить тексты старше недели и хранить 7 дней."
+            "/history import — загрузить result.json с сервера. /history all — хранить полученные сообщения без срока. /history 7 — удалить тексты старше недели и хранить 7 дней."
         )
     try:
         caller = await bot.get_chat_member(chat, message.from_user.id)
@@ -677,6 +766,8 @@ async def history_settings(message: Message, bot: Bot):
         return await message.reply("Не удалось проверить права администратора.")
     if caller.status not in ("administrator", "creator"):
         return await message.reply("Срок хранения меняет администратор группы.")
+    if arg == "import":
+        return await load_archive(message, bot)
     with db:
         if arg == "all":
             db.execute("INSERT OR IGNORE INTO full_history VALUES(?)", (chat,))
@@ -686,7 +777,7 @@ async def history_settings(message: Message, bot: Bot):
             db.execute("DELETE FROM topic_notes WHERE chat=?", (chat,))
     if arg == "all":
         archive_chats.add(chat)
-        notice = "Бот хранит полученные тексты группы без ограничения по времени, пока доступна база. Старые сообщения Telegram не загружаются."
+        notice = "Бот хранит полученные тексты группы без ограничения по времени, пока доступна база. Для загрузки старых сообщений из result.json отправь /history import."
     else:
         archive_chats.discard(chat)
         notice = "Бот хранит тексты группы 7 дней. Старые записи удалены."
@@ -1851,6 +1942,10 @@ async def start(message: Message):
 @dp.message(F.text.regexp(r"^/(?:забудь|forget)(?:@\w+)?\s*$"))
 async def forget(message: Message):
     with db:
+        db.execute(
+            "INSERT OR REPLACE INTO forgotten VALUES(?,?,?)",
+            (message.chat.id, message.from_user.id, int(time.time())),
+        )
         db.execute("DELETE FROM roster WHERE chat = ? AND uid = ?", (message.chat.id, message.from_user.id))
         db.execute("DELETE FROM log WHERE chat = ? AND uid = ?", (message.chat.id, message.from_user.id))
         db.execute("DELETE FROM stats WHERE chat = ? AND uid = ?", (message.chat.id, message.from_user.id))
@@ -3282,7 +3377,9 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     if group and not files and GAME.search(request):
         prompt = build(request, context) + game_block(message)
     else:
-        prompt = build(request, context) + (memory_block(message, request) if group and not files else "")
+        prompt = build(request, context) + (
+            await archive_read(message.chat.id, memory_block, message, request) if group and not files else ""
+        )
     if group:
         prompt += f"\nАвтор текущего запроса (данные): {author(message)}."
 
@@ -3874,7 +3971,7 @@ async def main():
     if not token:
         sys.exit("Нет BOT_TOKEN")
     bot = Bot(token)
-    await bot.delete_webhook()
+    await bot.delete_webhook(drop_pending_updates=False)
     timer = asyncio.create_task(stop_later()) if RUN_SECONDS else None
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())

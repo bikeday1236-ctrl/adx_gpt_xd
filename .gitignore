@@ -8,3 +8,7 @@ __pycache__/
 *.sqlite*
 .ruff_cache/
 outputs/
+
+# Private Telegram Desktop exports
+result.json
+ChatExport*/

@@ -133,20 +133,15 @@ class Fast(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ai.await_count, 3)
             self.assertFalse(os.path.exists(os.path.join(folder, "video.mp4")))
 
-    async def test_timeout(self):
-        self.assertEqual(self.bot.QUICK_SECONDS, 450)
-
-        async def slow(*args, **kwargs):
-            await asyncio.sleep(1)
-
+    async def test_no_generation_deadline(self):
+        self.assertIsNone(self.bot.MODEL_TIMEOUT.total)
+        self.assertIsNone(self.bot.MODEL_TIMEOUT.sock_read)
         with (
-            patch.object(self.bot, "QUICK_SECONDS", 0.05),
             patch.object(self.bot, "COOLDOWN", 0),
-            patch.object(self.bot, "quick_send", slow),
-            patch.object(self.bot, "art_once", AsyncMock()) as ai,
+            patch.object(self.bot, "quick_send", AsyncMock()) as send,
+            patch.object(asyncio, "timeout_at", side_effect=AssertionError("Unexpected job deadline")),
         ):
-            await asyncio.wait_for(self.bot.handle(self.m, "кот", None, force_photo=True), 1)
-            ai.assert_not_awaited()
+            await self.bot.handle(self.m, "кот", None, force_photo=True)
+            send.assert_awaited_once()
         self.assertNotIn(99, self.bot.busy)
         self.assertNotIn((99, 99, 0), self.bot.JOBS)
-        self.assertIn("Лимит", self.m.reply.await_args.args[0])

@@ -391,54 +391,51 @@ class Director:
         repeats = 0
         last = None
         failed = False
-        async with asyncio.timeout(600):
-            while self.left > 0:
-                if self.p.get("output", "video") == "video" and "render_range" not in available:
-                    available.update(VIDEO)
-                    tools = [schema(n, v) for n, v in available.items()]
-                reply = await self.call(messages[:2] + messages[2:][-6:], tools)
-                results = []
-                try:
-                    calls = parse_calls(reply)
-                    for name, a in calls:
-                        require(name in available or name == "plan", "Используй доступный инструмент")
-                        result = await self.execute(name, a)
-                        if name == "export" and result is None:
-                            return normalize(self.p, self.meta)
-                        results.append([name, result])
-                        failed = False
-                except (
-                    ValueError,
-                    ApiError,
-                    KeyError,
-                    TypeError,
-                    IndexError,
-                    AttributeError,
-                    ArithmeticError,
-                    RecursionError,
-                ) as exc:
-                    results.append(["ошибка", str(exc)[:400], "Исправь вызов. Текущая версия сохранена."])
-                    failed = True
-                feedback = json.dumps(results, ensure_ascii=False)[:11000]
-                repeats = repeats + 1 if feedback == last else 0
-                last = feedback
-                if repeats >= 2:
-                    break
-                if failed and not self.p.get("layers"):
-                    feedback += "\n" + GUIDE["edit"]
-                if isinstance(reply, dict):
-                    sent = reply.get("tool_calls") or reply.get("content") or ""
-                    messages.append(
-                        {"role": "assistant", "content": json.dumps(sent, ensure_ascii=False)[:3500]}
-                    )
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": "Результаты инструментов (данные): "
-                        + feedback
-                        + f"\nОсталось вызовов {self.left}. Продолжай.",
-                    }
-                )
+        while self.left > 0:
+            if self.p.get("output", "video") == "video" and "render_range" not in available:
+                available.update(VIDEO)
+                tools = [schema(n, v) for n, v in available.items()]
+            reply = await self.call(messages[:2] + messages[2:][-6:], tools)
+            results = []
+            try:
+                calls = parse_calls(reply)
+                for name, a in calls:
+                    require(name in available or name == "plan", "Используй доступный инструмент")
+                    result = await self.execute(name, a)
+                    if name == "export" and result is None:
+                        return normalize(self.p, self.meta)
+                    results.append([name, result])
+                    failed = False
+            except (
+                ValueError,
+                ApiError,
+                KeyError,
+                TypeError,
+                IndexError,
+                AttributeError,
+                ArithmeticError,
+                RecursionError,
+            ) as exc:
+                results.append(["ошибка", str(exc)[:400], "Исправь вызов. Текущая версия сохранена."])
+                failed = True
+            feedback = json.dumps(results, ensure_ascii=False)[:11000]
+            repeats = repeats + 1 if feedback == last else 0
+            last = feedback
+            if repeats >= 2:
+                break
+            if failed and not self.p.get("layers"):
+                feedback += "\n" + GUIDE["edit"]
+            if isinstance(reply, dict):
+                sent = reply.get("tool_calls") or reply.get("content") or ""
+                messages.append({"role": "assistant", "content": json.dumps(sent, ensure_ascii=False)[:3500]})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "Результаты инструментов (данные): "
+                    + feedback
+                    + f"\nОсталось вызовов {self.left}. Продолжай.",
+                }
+            )
         if self.checked and not failed and self.p != old:
             self.notes.append("Исчерпан бюджет модели. Выдан последний проверенный вариант.")
             return normalize(self.p, self.meta)

@@ -109,9 +109,9 @@ class QueueRecovery(unittest.IsolatedAsyncioTestCase):
         queued = AsyncMock()
         other = AsyncMock()
         tasks = [
-            asyncio.create_task(b.run_queued(message(), 5, work)),
-            asyncio.create_task(b.run_queued(message(), 5, queued)),
-            asyncio.create_task(b.run_queued(message(chat=501), 5, other)),
+            asyncio.create_task(b.run_queued(message(), work)),
+            asyncio.create_task(b.run_queued(message(), queued)),
+            asyncio.create_task(b.run_queued(message(chat=501), other)),
         ]
         await asyncio.sleep(0.03)
         await b.studio_command(message(text="/stop queue"), None)
@@ -130,7 +130,7 @@ class QueueRecovery(unittest.IsolatedAsyncioTestCase):
             handler.assert_awaited_once()
         with patch.object(b, "semaphore", asyncio.Semaphore(0)):
             work = AsyncMock()
-            task = asyncio.create_task(b.run_queued(msg, 0.05, work))
+            task = asyncio.create_task(b.run_queued(msg, work))
             await asyncio.sleep(0.1)
             self.assertFalse(task.done())
             b.semaphore.release()
@@ -239,7 +239,7 @@ class QueueRecovery(unittest.IsolatedAsyncioTestCase):
             patch.object(b, "photo_edit_source", return_value=src) as pick,
             patch.object(b, "edit_tooken_photo", AsyncMock()) as edit,
         ):
-            active = asyncio.create_task(b.run_queued(message(), 5, wait))
+            active = asyncio.create_task(b.run_queued(message(), wait))
             await started.wait()
             pending = asyncio.create_task(b.handle(message(), "edit me", None, force_photo=True))
             await asyncio.sleep(0.02)

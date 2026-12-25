@@ -92,8 +92,8 @@ ART_SELECTION = ContextVar("art_selection", default=None)
 ART_MAX_TOKENS = int(os.getenv("ART_MAX_TOKENS") or 16384)
 ART_ROUNDS = int(os.getenv("ART_ROUNDS") or 0)  # сколько раз посмотреть и поправить, 0 = не смотреть
 TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
-TIMEOUT = int(os.getenv("TIMEOUT") or 120)
-DEEP_TIMEOUT = int(os.getenv("DEEP_TIMEOUT") or 300)
+
+
 MAX_PARALLEL = max(1, int(os.getenv("MAX_PARALLEL") or 3))
 RUN_SECONDS = int(os.getenv("RUN_SECONDS") or 0)  # 0 = без обмеження
 
@@ -864,6 +864,7 @@ async def collect(handler, message: Message, data):
         return await handler(selected, data)
 
 
+MODEL_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=None)
 COOLDOWN = int(os.getenv("COOLDOWN") or 5)  # секунд между запросами одного человека
 last_request: dict[int, float] = {}
 warned: set[int] = set()
@@ -1081,9 +1082,7 @@ async def chat_report(message, request, deep=False, selected=None):
                 + "\n".join(lines)
             )
             try:
-                deadline = job.started + QUICK_SECONDS - 8 if job else None
-                async with asyncio.timeout_at(deadline):
-                    summary = await ask(body, deep=deep and final, system=CHAT_SYSTEM, selected=selected)
+                summary = await ask(body, deep=deep and final, system=CHAT_SYSTEM, selected=selected)
             except (ApiError, TimeoutError):
                 if not processed:
                     raise
@@ -1213,11 +1212,8 @@ async def complete_once(
     creative: bool = False,
 ) -> dict:
     has_media = any(isinstance(m["content"], list) for m in messages)
-    timeout = aiohttp.ClientTimeout(total=DEEP_TIMEOUT if deep else TIMEOUT)
-    if art or creative:
-        timeout = aiohttp.ClientTimeout(total=230, sock_connect=20, sock_read=200)
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=MODEL_TIMEOUT) as session:
             for number, (key, url, model) in enumerate(PROVIDERS, 1):
                 model = DEEP_MODEL if deep and number == 1 else model
                 if selected and not art:
@@ -1338,7 +1334,7 @@ async def transcribe(path: str) -> str:
     with open(path, "rb") as f:
         audio = base64.b64encode(f.read()).decode()
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TIMEOUT)) as session:
+        async with aiohttp.ClientSession(timeout=MODEL_TIMEOUT) as session:
             async with session.post(
                 url, headers={"Authorization": f"Bearer {CF_TOKEN}"}, json={"audio": audio}
             ) as resp:
@@ -3426,8 +3422,7 @@ async def studio_render(message, bot, project, request, command, job):
             )
             plan = normalize(plan, meta)
         else:
-            async with asyncio.timeout(120 if project["mode"] in ("NORMAL", "FAST") else 240):
-                plan = await director.plan(request, old, project["mode"])
+            plan = await director.plan(request, old, project["mode"])
         if command == "sheet":
             opts["times"] = [plan["duration"] * (i + 0.5) / 6 for i in range(6)]
         if command == "range" and plan.get("output") == "png":
@@ -3590,9 +3585,7 @@ async def studio_command(message: Message, bot: Bot):
             if not any("text" in l for l in plan["layers"]):
                 return await message.reply("В проекте нет титров.")
         return await message.reply_document(BufferedInputFile(data, name))
-    await run_queued(
-        message, QUICK_SECONDS, partial(run_studio, message, bot, project, request, command), studio=True
-    )
+    await run_queued(message, partial(run_studio, message, bot, project, request, command), studio=True)
 
 
 async def run_studio(message, bot, project, request, command, job):
@@ -3653,9 +3646,6 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         await message.reply(await member_report(message, bot, count_only=request.lower().startswith("сколько")))
         return
     if kind == "chat":
-        current = JOBS.get(key)
-        if current and getattr(current, "deadline", None):
-            current.deadline.reschedule(current.started + QUICK_SECONDS)
         report = await chat_report(message, request, deep, selected)
         await message.reply(
             report or "За этот период в доступной истории темы нет сообщений. Проверь /chatinfo."
@@ -3771,9 +3761,6 @@ def remember_answer(key, request, said):
     ][-6:]
 
 
-QUICK_SECONDS = 450
-
-
 async def quick_render(job, request, kind, folder, preview=False, fast=False):
     fmt, system = quick.prompt(request, kind)
     seconds = quick.duration(request) if kind != "png" else 1
@@ -3790,73 +3777,61 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
     if editing:
         system += " Второй агент смонтирует твой ролик. Создай весь исходный видеоряд с нужным действием. Не встраивай титры, монтажные фильтры и переходы."
     source_format = "JSON объекта world3d" if is3d else "SVG"
-    # The execution budget starts after admission. Leave time for rendering and delivery.
-    loop = asyncio.get_running_loop()
-    deadline = job.started + QUICK_SECONDS
-    reserve = 25 if kind == "png" else min(280, 45 + seconds * (5 if preview or fast else 17))
-    if editing:
-        reserve += 35
     best = None
     previous, feedback, images = None, "", None
     last_error = ""
     for attempt in range(1 if preset else 3):
-        remaining = deadline - loop.time() - reserve
-        if remaining < 5 and not preset:
-            break
         try:
-            async with asyncio.timeout(max(5, remaining)):
-                if preset:
-                    plan = preset
-                else:
-                    job.status = (
-                        "Уточняю детали и движение" if attempt else "Строю 3D-сцену" if is3d else "Рисую сцену"
-                    )
-                    if editing and not attempt:
-                        job.status += " · монтажёр готовит план"
-                    answer = await art_once(
-                        system, request[:3000], previous, feedback, images, optional=best is not None
-                    )
-                    if best and answer.strip().upper() == "OK":
-                        break
-                    previous, images = answer[:60000], None
-                    if is3d:
-                        scene = parse_json(answer)
-                        plan = scene3d.plan(scene.get("world3d", scene), kind, fmt, seconds)
-                    else:
-                        plan = quick.unpack(answer, request, kind, fmt)
-                if fast:
-                    plan["mode"] = "FAST"
-                    plan["fps"] = 18
-                job.status = "Проверяю кадры"
-                times = [seconds * f for f in (0, 0.18, 0.39, 0.63, 0.84, 0.98)] if kind != "png" else [0]
-                proof = await job.run("render", [], folder, plan=plan, meta=[], options={"times": times})
-                warnings = proof["warnings"]
-                if any("пустой кадр" in w or (kind != "png" and "чёрный кадр" in w) for w in warnings):
-                    raise ValueError("В кадре пусто. Проверь порядок слоёв и видимость.")
-                if kind != "png" and proof.get("still_frames"):
-                    raise ValueError("Кадры одинаковые. Сделай действие видимым и проверь перекрытия.")
-                concerns = [w for w in warnings if "вне кадра" in w or "неподвижность" in w]
-                if (
-                    kind != "png"
-                    and not preset
-                    and not is3d
-                    and sum("expr" in o or "keys" in o for o in plan["layers"]) < 2
-                ):
-                    concerns.append("Двигается один слой. Анимируй отдельные части героя и окружение.")
-                if best is None or len(concerns) <= best[0]:
-                    best = (len(concerns), plan)
-                if preset or attempt or not (VISION_MODEL or concerns) or deadline - loop.time() - reserve < 20:
-                    break
-                feedback = " ".join(concerns)
-                if VISION_MODEL:
-                    with open(proof["path"], "rb") as f:
-                        images = [await asyncio.to_thread(review_png, f.read())]
-                    feedback += " Посмотри на рендер. Проверь соответствие заданию, композицию, анатомию, крепление движущихся частей и обрезку. Если всё хорошо, ответь OK."
-                feedback += (
-                    f" Если нужна правка, верни целиком исправленный {source_format}, сохрани удачные детали."
+            if preset:
+                plan = preset
+            else:
+                job.status = (
+                    "Уточняю детали и движение" if attempt else "Строю 3D-сцену" if is3d else "Рисую сцену"
                 )
-        except TimeoutError:
-            break
+                if editing and not attempt:
+                    job.status += " · монтажёр готовит план"
+                answer = await art_once(
+                    system, request[:3000], previous, feedback, images, optional=best is not None
+                )
+                if best and answer.strip().upper() == "OK":
+                    break
+                previous, images = answer[:60000], None
+                if is3d:
+                    scene = parse_json(answer)
+                    plan = scene3d.plan(scene.get("world3d", scene), kind, fmt, seconds)
+                else:
+                    plan = quick.unpack(answer, request, kind, fmt)
+            if fast:
+                plan["mode"] = "FAST"
+                plan["fps"] = 18
+            job.status = "Проверяю кадры"
+            times = [seconds * f for f in (0, 0.18, 0.39, 0.63, 0.84, 0.98)] if kind != "png" else [0]
+            proof = await job.run("render", [], folder, plan=plan, meta=[], options={"times": times})
+            warnings = proof["warnings"]
+            if any("пустой кадр" in w or (kind != "png" and "чёрный кадр" in w) for w in warnings):
+                raise ValueError("В кадре пусто. Проверь порядок слоёв и видимость.")
+            if kind != "png" and proof.get("still_frames"):
+                raise ValueError("Кадры одинаковые. Сделай действие видимым и проверь перекрытия.")
+            concerns = [w for w in warnings if "вне кадра" in w or "неподвижность" in w]
+            if (
+                kind != "png"
+                and not preset
+                and not is3d
+                and sum("expr" in o or "keys" in o for o in plan["layers"]) < 2
+            ):
+                concerns.append("Двигается один слой. Анимируй отдельные части героя и окружение.")
+            if best is None or len(concerns) <= best[0]:
+                best = (len(concerns), plan)
+            if preset or attempt or not (VISION_MODEL or concerns):
+                break
+            feedback = " ".join(concerns)
+            if VISION_MODEL:
+                with open(proof["path"], "rb") as f:
+                    images = [await asyncio.to_thread(review_png, f.read())]
+                feedback += " Посмотри на рендер. Проверь соответствие заданию, композицию, анатомию, крепление движущихся частей и обрезку. Если всё хорошо, ответь OK."
+            feedback += (
+                f" Если нужна правка, верни целиком исправленный {source_format}, сохрани удачные детали."
+            )
         except (ValueError, ET.ParseError, OverflowError, ApiError) as exc:
             if isinstance(exc, ApiError) and (
                 not previous
@@ -3877,7 +3852,7 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
     if best is None:
         if last_error:
             raise ApiError("Сцена не прошла проверку. " + last_error)
-        raise ApiError("Лимит подготовки сцены истёк. " + job.status + ".")
+        raise ApiError("Не удалось получить полную сцену.")
     plan = best[1]
     result = await job.run("render", [], folder, plan=plan, meta=[], options={"preview": preview})
     return plan, result
@@ -3885,13 +3860,12 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
 
 async def plan_edit(request, fmt, seconds):
     try:
-        async with asyncio.timeout(150):
-            raw = await ask(
-                f"Длительность {seconds} с, формат {fmt}. Запрос пользователя: {request[:3000]}",
-                system=production.EDIT_PROMPT,
-                selected=ART_SELECTION.get(),
-                creative=True,
-            )
+        raw = await ask(
+            f"Длительность {seconds} с, формат {fmt}. Запрос пользователя: {request[:3000]}",
+            system=production.EDIT_PROMPT,
+            selected=ART_SELECTION.get(),
+            creative=True,
+        )
         return production.edit_options(parse_json(raw), fmt, seconds)
     except (ApiError, TimeoutError, ValueError, RecursionError) as exc:
         log.warning("План монтажа не получен (%s)", type(exc).__name__)
@@ -3907,9 +3881,8 @@ async def produce_clip(job, request, folder):
     if edit is not None:
         job.status = "Монтирую созданный ролик"
         try:
-            async with asyncio.timeout_at(job.started + QUICK_SECONDS - 15):
-                target = await make_edit(edit, [("video", result["path"], None)], folder)
-                await asyncio.to_thread(video_info, target)
+            target = await make_edit(edit, [("video", result["path"], None)], folder)
+            await asyncio.to_thread(video_info, target)
             return plan, {**result, "path": target}
         except (ApiError, TimeoutError, OSError) as exc:
             log.warning("Монтаж не завершён (%s)", type(exc).__name__)
@@ -3926,8 +3899,7 @@ async def quick_send(message, request, kind, folder, job, *, force_photo=False):
     ):
         job.status = "Генерирую изображение"
         try:
-            async with asyncio.timeout(QUICK_SECONDS if TOOKEN_IMAGE_MODEL else 60):
-                picture = await draw(request, job)
+            picture = await draw(request, job)
         except (TimeoutError, ApiError) as e:
             if TOOKEN_IMAGE_MODEL or "Фильтр" in str(e):
                 raise
@@ -3992,13 +3964,12 @@ async def photo_brief(request, has_photo, job=None):
     mode = "edit" if has_photo else "new"
     prompt = request
     try:
-        async with asyncio.timeout(90):
-            raw = await ask(
-                json.dumps({"photo_available": has_photo, "request": request[:5000]}, ensure_ascii=False),
-                system=PHOTO_PLANNER,
-                creative=True,
-                selected=ART_SELECTION.get(),
-            )
+        raw = await ask(
+            json.dumps({"photo_available": has_photo, "request": request[:5000]}, ensure_ascii=False),
+            system=PHOTO_PLANNER,
+            creative=True,
+            selected=ART_SELECTION.get(),
+        )
         plan = parse_json(raw)
         if isinstance(plan.get("prompt"), str) and 0 < len(plan["prompt"].strip()) <= 6000:
             prompt = plan["prompt"].strip()
@@ -4083,13 +4054,6 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
             and re.search(r"эт[иоу]|референс|исходник|прислан|с фото|на фото|по фото|из них", request, re.I)
         ):
             kind = None
-    duration = (
-        QUICK_SECONDS
-        if source or kind or WANTS.search(request) or production.creative(request)
-        else 300
-        if deep
-        else 150
-    )
 
     async def work(job):
         with tempfile.TemporaryDirectory() as folder:
@@ -4101,10 +4065,10 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
                 job.status = "Обрабатываю запрос"
                 await agent(message, request, bot, folder, deep)
 
-    await run_queued(message, duration, work)
+    await run_queued(message, work)
 
 
-async def run_queued(message, duration, work, *, studio=False):
+async def run_queued(message, work, *, studio=False):
     key = user_key(message)
     uid = key[1] or key[0]
     model = reply_model(message.chat.id)
@@ -4132,10 +4096,8 @@ async def run_queued(message, duration, work, *, studio=False):
             job.started = asyncio.get_running_loop().time()
             if not studio:
                 last_request[uid] = time.monotonic()
-            job.deadline = asyncio.timeout_at(job.started + duration)
-            async with job.deadline:
-                job.status = "Подготавливаю проект" if studio else "Начинаю обработку"
-                await work(job)
+            job.status = "Подготавливаю проект" if studio else "Начинаю обработку"
+            await work(job)
     except asyncio.CancelledError:
         if not job.cancelled:
             raise
@@ -4203,7 +4165,7 @@ async def tooken_image(prompt: str, source=None, mime="image/jpeg", *, high_qual
         form.add_field("image", source, filename="source." + mime.split("/")[-1], content_type=mime)
         payload = {"data": form}
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=QUICK_SECONDS)) as session:
+        async with aiohttp.ClientSession(timeout=MODEL_TIMEOUT) as session:
             async with session.post(
                 f"https://tooken.club/v1/images/{endpoint}",
                 headers={"Authorization": f"Bearer {key}"},
@@ -4233,7 +4195,7 @@ async def draw(prompt: str, job=None) -> bytes:
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/@cf/black-forest-labs/flux-1-schnell"
     headers = {"Authorization": f"Bearer {CF_TOKEN}"}
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TIMEOUT)) as session:
+        async with aiohttp.ClientSession(timeout=MODEL_TIMEOUT) as session:
             async with session.post(url, headers=headers, json={"prompt": prompt[:2000], "steps": 4}) as resp:
                 data = await resp.json()
                 if resp.status == 429:

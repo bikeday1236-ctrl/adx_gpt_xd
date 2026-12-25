@@ -4,6 +4,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 
+from . import scene3d
 from .legacy import validate_svg
 
 CREATE = re.compile(
@@ -19,11 +20,17 @@ LENGTH = re.compile(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(?:с(?:ек\w*)?|s(?:ec\w*
 
 
 def intent(request):
+    if scene3d.DEMO.fullmatch(request.strip()):
+        return "video" if 1 <= duration(request) <= 15 else None
     if not (
         CREATE.search(request.strip())
-        or re.match(r"^(видео|фото|картинка|анимация|ролик)\s+[^?]+$", request.strip(), re.I)
+        or re.match(
+            r"^(?:(?:3\s*[дd]|тр[её]хмерн\w*)[ -]+)?(?:видео|фото|картинка|анимация|ролик)\s+[^?]+$",
+            request.strip(),
+            re.I,
+        )
     ) or re.search(
-        r"\b(?:из|с|по) (?:этих|этого|этой|моих|моего|моей|фото|видео|файла)|прошл\w*|предыдущ\w*|замени|монтаж|эдит|коллаж|обрежь|субтитр\w*|как (?:сделать|создать)|скрипт|инструкци\w*|промп?т|код для",
+        r"\b(?:из|с|по) (?:этих|этого|этой|моих|моего|моей|фото|видео|файла)|прошл\w*|предыдущ\w*|замени|монтаж|\b(?:[эе]дит|edit)\b|коллаж|обрежь|субтитр\w*|как (?:сделать|создать)|скрипт|инструкци\w*|промп?т|код для",
         request,
         re.I,
     ):

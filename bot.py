@@ -38,7 +38,7 @@ from aiogram.types import (
 )
 
 from chat_import import ImportIssue, import_group
-from editor import drive, quick
+from editor import drive, quick, scene3d
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
 from editor.jobs import Job
@@ -1098,34 +1098,74 @@ async def chat_report(message, request, deep=False, selected=None):
     return f"{label} {processed} из {total} сохранённых сообщений темы.\n\n" + summary[:3500]
 
 
-async def read_reply(resp) -> dict:
-    """Обычный JSON или поток (SSE): поток не даёт прокси оборвать долгий ответ по 504."""
-    if "text/event-stream" not in resp.headers.get("Content-Type", ""):
-        return (await resp.json())["choices"][0]["message"]
-    buffer, parts, finished = b"", [], False
-    functions = {}
-    async for chunk in resp.content.iter_any():  # строки бывают длиннее лимита readline
-        buffer += chunk
-        *lines, buffer = buffer.split(b"\n")
+def visible_text(content):
+    if isinstance(content, list):
+        return "".join(
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") in ("text", "output_text")
+            and isinstance(part.get("text"), str)
+        )
+    return content if isinstance(content, str) else ""
+
+
+def reply_delta(choice):
+    if not isinstance(choice, dict):
+        raise ValueError("Неверный формат ответа")
+    delta = choice.get("delta") or choice.get("message") or {}
+    if not isinstance(delta, dict):
+        raise ValueError("Неверный формат сообщения")
+    if choice.get("finish_reason") == "content_filter" or delta.get("refusal"):
+        raise ApiError("Фильтр модели отклонил запрос.")
+    return {**delta, "content": visible_text(delta.get("content", choice.get("text")))}
+
+
+async def stream_lines(content):
+    buffer = b""
+    async for chunk in content.iter_any():
+        *lines, buffer = (buffer + chunk).split(b"\n")
         for line in lines:
-            line = line.strip()
-            if not line.startswith(b"data:"):
+            yield line.strip()
+    if buffer:
+        yield buffer.strip()
+
+
+async def read_reply(resp) -> dict:
+    """Обычный JSON или поток SSE, включая последнее событие без перевода строки."""
+    if "text/event-stream" not in resp.headers.get("Content-Type", "").lower():
+        body = await resp.json()
+        if not isinstance(body, dict):
+            raise ValueError("Нужен ответ JSON")
+        if body.get("error"):
+            raise ApiError("Сервер модели вернул ошибку.", 502)
+        return reply_delta((body.get("choices") or [{}])[0])
+    parts, finished = [], False
+    functions = {}
+    async for line in stream_lines(resp.content):
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            finished = True
+            break
+        if not data:
+            continue
+        event = json.loads(data)
+        if event.get("error"):
+            raise ApiError("Модель оборвала ответ с ошибкой.", 502)
+        for choice in event.get("choices") or []:
+            if choice.get("index", 0) != 0:
                 continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                finished = True
-                continue
-            event = json.loads(data)
-            if event.get("error"):
-                raise ApiError("Модель оборвала ответ с ошибкой.", 502)
-            for choice in event.get("choices") or []:
-                delta = choice.get("delta") or {}
-                parts.append(delta.get("content") or "")
-                for call in delta.get("tool_calls") or []:
-                    fn = functions.setdefault(call.get("index", 0), {"name": "", "arguments": ""})
-                    for k in fn:
-                        fn[k] += (call.get("function") or {}).get(k) or ""
-                finished = finished or bool(choice.get("finish_reason"))
+            delta = reply_delta(choice)
+            if choice.get("message") and not choice.get("delta") and delta["content"]:
+                parts.clear()
+            parts.append(delta["content"])
+            for call in delta.get("tool_calls") or []:
+                fn = functions.setdefault(call.get("index", 0), {"name": "", "arguments": ""})
+                for k in fn:
+                    fn[k] += (call.get("function") or {}).get(k) or ""
+            finished = finished or bool(choice.get("finish_reason"))
     if not finished:
         raise ApiError("Ответ модели оборвался на середине.", 502)
     return {"content": "".join(parts), "tool_calls": [{"function": fn} for fn in functions.values()]}
@@ -1138,6 +1178,7 @@ async def complete(
     art: bool = False,
     *,
     selected: str | None = None,
+    plain_art: bool = False,
 ) -> dict:
     has_media = any(isinstance(m["content"], list) for m in messages)
     timeout = aiohttp.ClientTimeout(total=DEEP_TIMEOUT if deep else TIMEOUT)
@@ -1166,6 +1207,8 @@ async def complete(
                         {**plain, "max_tokens": ART_MAX_TOKENS, "stream": True},
                         plain,
                     ]
+                if plain_art:
+                    tries = [plain]
                 if tools:
                     extra = {"tools": tools, "tool_choice": "auto"}
                     tries = [{**full, **extra}, {**plain, **extra}, plain]
@@ -1198,7 +1241,7 @@ async def complete(
 
 
 def clean(text: str | None) -> str:
-    return re.sub(r"<think>.*?</think>|<tool_call>.*?</tool_call>", "", text or "", flags=re.S).strip()
+    return re.sub(r"<think>.*?(?:</think>|$)|<tool_call>.*?</tool_call>", "", text or "", flags=re.S).strip()
 
 
 async def ask(
@@ -1494,8 +1537,11 @@ async def art_once(
             ]
         messages += [{"role": "assistant", "content": previous}, {"role": "user", "content": content}]
     text = clean((await complete(messages, art=True)).get("content"))
+    if not text and not previous:
+        log.warning("Пустая сцена, повтор без потока и дополнительных параметров")
+        text = clean((await complete(messages, art=True, plain_art=True)).get("content"))
     if not text:
-        raise ApiError("Модель вернула пустой ответ.")
+        raise ApiError("Модель не прислала код сцены. Проверь ART_MODEL или DEEP_MODEL на хостинге.")
     return text
 
 
@@ -2964,9 +3010,38 @@ WANTS = re.compile(
     r"исправ|поправ|передел|переробі|виправ|мультик|обре[жз]|обріж|ускор|замедл|склей|рисуй|малюй|фильтр|фільтр|надпис|подпиши|ч/б",
     re.I,
 )
-MUST_EDIT = re.compile(
-    r"(?:[сз]дела[йт]\w*|зроби\w*|создай)\W+(?:\w+\W+){0,3}?(эдит|едит|edit|гиф|гіф|gif)", re.I
+EDIT_WORD = r"(?:эдит|едит|edit|монтаж)"
+EDIT_START = r"^\s*(?:(?:пж|пожалуйста|можешь|мне|бот)[, ]+)*(?:[сз]дела(?:й|ть)|зроби|создай|собери|make)\s+"
+SIMPLE_EDIT = re.compile(
+    rf"(?:{EDIT_START})?(?:(?:мне|красивый|крутой|плавный)\s+)*{EDIT_WORD}"
+    r"(?:\s+(?:из|с|з|по)\s+(?:[эе]то(?:го|й)?|них|них всех|[эе]тих|фото|видео)(?:\s+(?:фото|видео))?)?[.! ]*",
+    re.I,
 )
+MUST_EDIT = re.compile(
+    rf"{EDIT_START}(?:\w+\W+){{0,5}}?(?:{EDIT_WORD}|гиф|гіф|gif)\b|"
+    rf"^(?:{EDIT_WORD}\s+(?:из|с|под|на|по)|смонтируй|змонтуй)\b|"
+    rf"{EDIT_START}(?:видео|ролик|відео)\s+(?:из|с|з)\s+(?:фото|видео|[эе]тих|[эе]того|них)\b",
+    re.I,
+)
+
+
+def local_edit(request, files):
+    args = {}
+    if not any(re.search(rf"\b{name}\b", request, re.I) for name in PRESETS):
+        args["preset"] = "cinematic"
+    if re.search("без звука|без аудио", request, re.I):
+        args["mute"] = True
+    elif not re.search("без муз", request, re.I) and (
+        sound := next((i for i, f in enumerate(files, 1) if f[0] == "sound"), None)
+    ):
+        args["sound"] = sound
+    length = quick.LENGTH.search(request)
+    if length and sum(f[0] != "sound" for f in files) == 1:
+        i = next(i for i, f in enumerate(files, 1) if f[0] != "sound")
+        args["clips"] = [{"file": i, "duration": float(length[1].replace(",", "."))}]
+    return args
+
+
 ROUTER = (
     'Выбери инструмент для просьбы. Выведи только JSON {"tool": имя или null, "args": {}}. '
     "null — если нужен обычный текстовый ответ. Инструменты: " + json.dumps(TOOLS, ensure_ascii=False)
@@ -3474,10 +3549,12 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     key = user_key(message)
     group = message.chat.type != "private"
     selected = reply_model(message.chat.id)
+    simple_edit = SIMPLE_EDIT.fullmatch(request.strip())
+    montage = bool(simple_edit or MUST_EDIT.search(request))
     kind = "normal"
     if group and (media_of(message) or media_of(reply)) and MEMBER_REQUEST.fullmatch(request.strip()):
         kind = "members"
-    elif group and not media_of(message) and not media_of(reply):
+    elif group and not montage and not media_of(message) and not media_of(reply):
         kind = await request_kind(request, selected)
     if kind == "stats":
         await send(message, stats_answer(message, request))
@@ -3495,7 +3572,7 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         )
         return
     items = media_of(message) + media_of(reply)
-    if not items and (WANTS.search(request) or re.search(r"фот|эти|это видео", request, re.I)):
+    if not items and (montage or WANTS.search(request) or re.search(r"фот|эти|это видео", request, re.I)):
         fresh_items = sorted(
             (m for t, m in recent_media.get(key, []) if time.time() - t < 900), key=lambda m: m.message_id
         )
@@ -3505,11 +3582,21 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
                 continue
             seen.add(m.media_group_id)
             items.extend(media_of(m))
-        if not re.search(r"музык|музик|аудио|аудіо|звук|трек|песн|пісн|эдит|едит|монтаж", request, re.I):
+        if not re.search(
+            r"музык|музик|аудио|аудіо|звук|трек|песн|пісн|эдит|едит|монтаж|\bedit\b", request, re.I
+        ):
             items = [f for f in items if f[0] != "sound"]
         items = items[-10:]
 
+    if montage and not any(kind in ("photo", "video") for kind, _ in items):
+        raise ApiError("Для монтажа прикрепи фото или видео либо ответь на него командой «сделай эдит».")
     files = await download(items, bot, folder)
+    if simple_edit:
+        if key in JOBS:
+            JOBS[key].status = "Собираю монтаж"
+        await run_tool("make_edit", local_edit(request, files), request, message, files, folder)
+        remember_answer(key, request, "Готовый монтаж отправлен в чат.")
+        return
     native = any(f[0] == "video" for f in files) and await supports_video(folder)
 
     context = reply_chain(message)
@@ -3548,6 +3635,8 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         else:
             raise
     calls = tool_calls(answer)
+    if not calls and montage and not clean(answer.get("content")):
+        calls = [("make_edit", local_edit(request, files))]
     if not calls and (WANTS.search(request) or (files and not answer)):
         try:
             choice = parse_json(
@@ -3558,8 +3647,8 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
             )
         except ApiError:
             pass
-    if not calls and MUST_EDIT.search(request) and any(f[0] != "sound" for f in files):
-        calls = [("make_edit", {})]
+    if not calls and montage:
+        calls = [("make_edit", local_edit(request, files))]
     if calls:
         for name, args in calls:
             await run_tool(name, args, request, message, files, folder)
@@ -3570,6 +3659,10 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         if not said:
             raise ApiError(str("Модель вернула пустой ответ." if answer else "Модель не приняла этот файл."))
         await send(message, said)
+    remember_answer(key, request, said)
+
+
+def remember_answer(key, request, said):
     dialog[key] = [
         *dialog.get(key, []),
         {"role": "user", "content": request[:1500]},
@@ -3583,7 +3676,14 @@ QUICK_SECONDS = 450
 async def quick_render(job, request, kind, folder, preview=False, fast=False):
     fmt, system = quick.prompt(request, kind)
     seconds = quick.duration(request) if kind != "png" else 1
-    preset = drive.match(request, seconds, kind, fmt)
+    is3d = kind != "png" and bool(scene3d.REQUEST.search(request))
+    if is3d:
+        system = scene3d.PROMPT + f" Формат {fmt}, длительность {seconds} с."
+        demo = scene3d.demo(request)
+        preset = scene3d.plan(demo, kind, fmt, seconds) if demo else None
+    else:
+        preset = drive.match(request, seconds, kind, fmt)
+    source_format = "JSON объекта world3d" if is3d else "SVG"
     # Time spent in the queue and on optional photo generation is already on the clock.
     loop = asyncio.get_running_loop()
     deadline = job.started + QUICK_SECONDS
@@ -3600,12 +3700,18 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                 if preset:
                     plan = preset
                 else:
-                    job.status = "Рисую сцену" if not attempt else "Уточняю детали и движение"
+                    job.status = (
+                        "Уточняю детали и движение" if attempt else "Строю 3D-сцену" if is3d else "Рисую сцену"
+                    )
                     answer = await art_once(system, request[:3000], previous, feedback, images)
                     if best and answer.strip().upper() == "OK":
                         break
                     previous, images = answer[:60000], None
-                    plan = quick.unpack(answer, request, kind, fmt)
+                    if is3d:
+                        scene = parse_json(answer)
+                        plan = scene3d.plan(scene.get("world3d", scene), kind, fmt, seconds)
+                    else:
+                        plan = quick.unpack(answer, request, kind, fmt)
                 if fast:
                     plan["mode"] = "FAST"
                     plan["fps"] = 18
@@ -3618,7 +3724,12 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                 if kind != "png" and proof.get("still_frames"):
                     raise ValueError("Кадры одинаковые. Сделай действие видимым и проверь перекрытия.")
                 concerns = [w for w in warnings if "вне кадра" in w or "неподвижность" in w]
-                if kind != "png" and not preset and sum("expr" in o or "keys" in o for o in plan["layers"]) < 2:
+                if (
+                    kind != "png"
+                    and not preset
+                    and not is3d
+                    and sum("expr" in o or "keys" in o for o in plan["layers"]) < 2
+                ):
                     concerns.append("Двигается один слой. Анимируй отдельные части героя и окружение.")
                 if best is None or len(concerns) <= best[0]:
                     best = (len(concerns), plan)
@@ -3629,7 +3740,9 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                     with open(proof["path"], "rb") as f:
                         images = [await asyncio.to_thread(review_png, f.read())]
                     feedback += " Посмотри на рендер. Проверь соответствие заданию, композицию, анатомию, крепление движущихся частей и обрезку. Если всё хорошо, ответь OK."
-                feedback += " Если нужна правка, верни целиком исправленный SVG, сохрани удачные детали."
+                feedback += (
+                    f" Если нужна правка, верни целиком исправленный {source_format}, сохрани удачные детали."
+                )
         except TimeoutError:
             break
         except (ValueError, ET.ParseError, OverflowError, ApiError) as exc:
@@ -3647,7 +3760,7 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
             log.warning("Проверка сцены, попытка %s: %s", attempt + 1, type(exc).__name__)
             if best is not None:
                 break
-            feedback = f"Исправь ошибку рендера «{last_error}». Верни полный SVG до 3100 токенов. Закрой теги."
+            feedback = f"Исправь ошибку рендера «{last_error}». Верни полный {source_format} до 3100 токенов."
     if best is None:
         if last_error:
             raise ApiError("Сцена не прошла проверку. " + last_error)
@@ -3784,7 +3897,7 @@ def photo_edit_source(message, request, force_photo):
         ):
             return None
     if re.search(
-        r"\b(?:эдит|едит|монтаж|коллаж|код|svg|текстом|описание|разбор|промп?т|стикерпак|контраст|яркость|субтитры)\b",
+        r"\b(?:эдит|едит|edit|монтаж|коллаж|код|svg|текстом|описание|разбор|промп?т|стикерпак|контраст|яркость|субтитры)\b",
         request,
         re.I,
     ):
@@ -3832,7 +3945,12 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
     key = user_key(message)
     source = photo_edit_source(message, request, force_photo)
     kind = "png" if force_photo else None
-    if not force_photo and not deep and not media_of(message) and not media_of(message.reply_to_message):
+    if (
+        not force_photo
+        and (not deep or scene3d.REQUEST.search(request))
+        and not media_of(message)
+        and not media_of(message.reply_to_message)
+    ):
         kind = quick.intent(request)
         if (
             not (kind == "png" and TOOKEN_IMAGE_MODEL and NO_REF.search(request))

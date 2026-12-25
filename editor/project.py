@@ -5,6 +5,7 @@ import re
 from copy import deepcopy
 from uuid import uuid4
 
+from . import world3d
 from .animation import bake
 from .expressions import parse
 from .legacy import FX_NAMES, effects_for, seconds, validate_svg
@@ -24,7 +25,19 @@ TRANSITIONS = set(
 BLENDS = set(
     "normal add screen multiply overlay soft_light hard_light darken lighten difference exclusion dodge burn".split()
 )
-SOURCES = ("file", "text", "svg", "scene", "solid", "group", "adjustment", "particles", "visualizer", "tone")
+SOURCES = (
+    "file",
+    "text",
+    "svg",
+    "scene",
+    "solid",
+    "world3d",
+    "group",
+    "adjustment",
+    "particles",
+    "visualizer",
+    "tone",
+)
 LIMIT = 350_000
 
 
@@ -200,6 +213,8 @@ def normalize(plan, assets=(), draft=False):
             require(len(types) == 1, "У слоя должен быть один источник")
             kind = types[0]
             duration = 0
+            if kind == "world3d":
+                world3d.validate(o[kind])
             if kind == "group":
                 require(o.get("group") is True, "Для группы укажи group=true")
             if kind == "adjustment":

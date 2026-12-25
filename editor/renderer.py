@@ -9,6 +9,7 @@ import cv2 as cv
 import numpy as np
 from PIL import Image
 
+from . import world3d
 from .animation import animated_svg
 from .audio import mix
 from .cache import DraftCache
@@ -75,6 +76,13 @@ class Engine:
     def source(self, o, env, key):
         t = env["t"]
         w, h = self.w, self.h
+        if "world3d" in o:
+
+            def empty():
+                if self.sample:
+                    self.check.warn(o["id"] + " пустой кадр 3D", self.t)
+
+            return world3d.frame(o["world3d"], w, h, env["p"], on_empty=empty)
         if "scene" in o:
             child = self.plan["scenes"][o["scene"]]
             u = clock(o, t) + o.get("offset", 0)

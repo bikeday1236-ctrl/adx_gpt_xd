@@ -1,0 +1,53 @@
+{
+  "format": "vertical",
+  "duration": 6,
+  "output": "video",
+  "quality": "hd",
+  "fps": 30,
+  "layers": [
+    {
+      "file": 1,
+      "start": 0,
+      "end": 6,
+      "offset": 0,
+      "fit": "cover",
+      "audio_in": 0.1,
+      "audio_out": 0.45,
+      "keys": [
+        {"t": 0, "scale": 1.0},
+        {"t": 6, "scale": 1.08, "ease": "linear"}
+      ]
+    },
+    {
+      "file": 2,
+      "start": 1,
+      "end": 5,
+      "width": 0.72,
+      "shape": "round",
+      "shadow": true,
+      "mute": true,
+      "fade_in": 0.24,
+      "fade_out": 0.34,
+      "keys": [
+        {"t": 0, "x": 0.5, "y": 0.68, "rotate": -6, "scale": 0.7},
+        {"t": 0.38, "y": 0.51, "rotate": 2, "scale": 1.05, "ease": "out"},
+        {"t": 0.68, "y": 0.5, "rotate": 0, "scale": 1.0},
+        {"t": 3.5, "y": 0.47, "scale": 1.04},
+        {"t": 4, "y": 0.4, "scale": 0.9, "ease": "in"}
+      ]
+    }
+  ],
+  "effects": [
+    {
+      "name": "custom",
+      "start": 1,
+      "end": 1.8,
+      "code": {
+        "zoom": "1+0.12*sin(pi*p)*exp(-2*p)",
+        "dx": "0.012*sin(35*t)*(1-p)*(1-p)",
+        "rgb": "8*sin(pi*p)*(1-p)"
+      }
+    },
+    {"name": "vignette", "start": 0, "end": 6, "strength": 0.45}
+  ]
+}

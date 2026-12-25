@@ -1,3 +1,11 @@
-aiogram
-cairosvg
-imageio-ffmpeg
+# Recommended Python 3.12. Install the Cairo library and a Cyrillic font on the host.
+aiogram>=3.20,<4
+aiohttp>=3.10,<4
+CairoSVG>=2.8,<3
+defusedxml>=0.7
+Pillow>=10
+imageio-ffmpeg>=0.6
+numpy>=1.26
+opencv-python-headless>=4.9
+# Only required for automatic subject extraction. Chroma key and edge mode work without this.
+rembg[cpu]>=2.0.67,<3

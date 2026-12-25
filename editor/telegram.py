@@ -1,0 +1,74 @@
+"""Представление и маршрутизация действий студии."""
+
+import os
+from importlib.util import find_spec
+
+from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+
+from .legacy import ApiError, ffmpeg_path
+from .project import MODES
+
+HELP = (
+    "Открыт проект. Пришли до 10 файлов без подписи или опиши рисунок с нуля.\n"
+    "/preview — черновик с описанием или правкой\n"
+    "/preview с 1 по 3 секунду покажи фото 2 поверх видео 1, добавь мягкую тень\n"
+    "/render — экспорт. Можно добавить описание\n"
+    "/files — исходники · /plan — JSON проекта\n"
+    "/undo и /redo — история · /quality PRO — качество\n"
+    "/sheet — раскадровка · /range 1 3 — пробный отрезок\n"
+    "/srt и /ass — сохранить титры. Для импорта приложи файл с подписью /preview\n"
+    "/fx — эффекты · /diagnostics — состояние · /stop — остановить\n"
+    "Планы и ссылки Telegram хранятся на диске до /clear. Через 30 минут открой /studio для продолжения."
+)
+
+
+def controls(uid, running=False, quality=False):
+    if running:
+        rows = [[("Прогресс", "progress"), ("Остановить", "stop")]]
+    elif quality:
+        rows = [[(k, "quality " + k) for k in MODES]]
+    else:
+        rows = [
+            [("Предпросмотр", "preview"), ("Рендер", "render"), ("Изменить", "edit")],
+            [("Отменить", "undo"), ("Вернуть", "redo"), ("Качество", "quality")],
+            [("Оригинал", "original"), ("Проект", "plan"), ("Кадры", "sheet")],
+        ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=label, callback_data=f"es:{uid}:{cmd}") for label, cmd in row]
+            for row in rows
+        ]
+    )
+
+
+async def deliver(message, path, preview, notes, document=False):
+    if os.path.getsize(path) > 49_000_000:
+        raise ApiError("Результат больше 49 МБ. Выбери HD или сократи проект.")
+    ext = os.path.splitext(path)[1]
+    caption = "Черновик" if preview else "Результат"
+    if notes:
+        caption += "\nСтоит проверить\n" + "\n".join(dict.fromkeys(notes))[:800]
+    data = FSInputFile(path, filename=("preview" if preview else "result") + ext)
+    opts = dict(caption=caption, reply_markup=controls(message.from_user.id))
+    if document or ext in (".png", ".jpg"):
+        await message.reply_document(data, **opts)
+    elif ext == ".gif":
+        await message.reply_animation(data, **opts)
+    else:
+        await message.reply_video(data, **opts, supports_streaming=True)
+
+
+def diagnostics(has_api, has_vision):
+    names = {
+        "Модель": has_api,
+        "Vision": has_vision,
+        "FFmpeg": bool(ffmpeg_path()),
+        "OpenCV": find_spec("cv2"),
+        "Автомаска": find_spec("rembg") and find_spec("onnxruntime"),
+        "CairoSVG": find_spec("cairosvg"),
+    }
+    return (
+        "Студия 2 · CPU\n"
+        + "\n".join(f"{k} — {'настроено' if v else 'нет'}" for k, v in names.items())
+        + "\nПодключение к API здесь не проверяется."
+    )

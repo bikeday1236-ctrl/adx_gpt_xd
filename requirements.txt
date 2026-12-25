@@ -1,11 +1,11 @@
-# Recommended Python 3.12. Install the Cairo library and a Cyrillic font on the host.
+# Python 3.12. Linux packages: libcairo2, fonts-dejavu-core and ffmpeg.
 aiogram>=3.20,<4
 aiohttp>=3.10,<4
 CairoSVG>=2.8,<3
-defusedxml>=0.7
-Pillow>=10
-imageio-ffmpeg>=0.6
-numpy>=1.26
-opencv-python-headless>=4.9
-# Only required for automatic subject extraction. Chroma key and edge mode work without this.
+defusedxml>=0.7,<1
+Pillow>=10,<14
+imageio-ffmpeg>=0.6,<1
+numpy>=1.26,<3
+opencv-python-headless>=4.9,<6
+# Automatic masking only. Can be omitted on a small server using chroma/edge.
 rembg[cpu]>=2.0.67,<3

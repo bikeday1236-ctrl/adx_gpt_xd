@@ -1,9 +1,6 @@
 name: ADHGPT bot
 
 on:
-  push:
-    branches: [main]
-    paths: [bot.py, requirements.txt, .github/workflows/bot.yml]
   workflow_dispatch:
 
 permissions:
@@ -20,6 +17,10 @@ jobs:
     env:
       UNCENSOREDLABS_KEY_1: ${{ secrets.UNCENSOREDLABS_KEY_1 }}
       UNCENSOREDLABS_KEY_2: ${{ secrets.UNCENSOREDLABS_KEY_2 }}
+      VISION_MODEL: ${{ vars.VISION_MODEL }}
+      DEEP_MODEL: ${{ vars.DEEP_MODEL }}
+      ART_MODEL: ${{ vars.ART_MODEL }}
+      STUDIO_CALLS: ${{ vars.STUDIO_CALLS }}
       MODEL: ${{ vars.MODEL }}
       TEMPERATURE: ${{ vars.TEMPERATURE }}
       MAX_TOKENS: ${{ vars.MAX_TOKENS }}
@@ -29,8 +30,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt
-      - name: Перевірка API
+      - name: Установить медиабиблиотеки
+        run: sudo apt-get update && sudo apt-get install -y libcairo2 fonts-dejavu-core ffmpeg
+      - run: python -m pip install -r requirements.txt
+      - name: Проверить редактор без запросов к API
+        run: python bot.py --check-editor
+      - name: Проверка API
         run: python bot.py --check
       - name: Запуск бота
         env:

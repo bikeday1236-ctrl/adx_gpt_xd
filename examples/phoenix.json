@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "id": "phoenix",
+  "output": "png",
+  "mode": "PRO",
+  "format": "square",
+  "transparent": true,
+  "duration": 1,
+  "layers": [
+    {
+      "id": "wings",
+      "svg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><g stroke='#140F1C' stroke-width='12' stroke-linejoin='round' fill='#F45227'><path d='M250 399 Q128 388 57 292 L111 305 Q54 271 29 190 L87 221 Q35 154 51 49 Q99 109 165 134 Q230 164 239 228 Z'/><path d='M262 399 Q384 388 455 292 L401 305 Q458 271 483 190 L425 221 Q477 154 461 49 Q413 109 347 134 Q282 164 273 228 Z'/></g><g fill='#FFB72A'><path d='M64 83 Q113 134 166 156 Q212 177 221 234 Q111 215 64 83 M69 235 L198 279 Q110 291 69 235 M98 320 L215 348 L202 366 Q154 359 98 320'/><path d='M448 83 Q399 134 346 156 Q300 177 291 234 Q401 215 448 83 M443 235 L314 279 Q402 291 443 235 M414 320 L297 348 L310 366 Q358 359 414 320'/></g><path fill='#FFF28C' d='M83 112 Q176 174 183 193 Q122 185 83 112 M429 112 Q336 174 329 193 Q390 185 429 112'/></svg>"
+    },
+    {
+      "id": "tail",
+      "svg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><path d='M213 269 Q154 307 163 428 Q195 414 206 394 Q206 437 256 481 Q306 437 306 394 Q317 414 349 428 Q358 307 299 269 Z' fill='#F45227' stroke='#140F1C' stroke-width='12' stroke-linejoin='round'/><path d='M204 296 Q187 325 182 393 L216 358 Q227 423 256 450 Q285 423 296 358 L330 393 Q325 325 308 296 Z' fill='#FFB72A'/><path fill='#FFF28C' d='M234 349 Q235 395 256 414 Q277 395 278 349 Z'/></svg>"
+    },
+    {
+      "id": "head",
+      "svg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><g stroke='#140F1C' stroke-linecap='round' stroke-linejoin='round'><path fill='#FFB72A' stroke-width='12' d='M184 208 Q141 154 159 78 L222 130 Q216 74 256 30 Q296 74 290 130 L353 78 Q371 154 328 208 L347 202 Q375 266 317 309 L340 314 Q312 345 278 343 L256 372 L234 343 Q200 345 172 314 L195 309 Q137 266 165 202 Z'/><path fill='#F45227' stroke-width='10' d='M256 206 Q178 196 116 152 Q131 227 191 243 Q211 248 226 277 L256 260 L286 277 Q301 248 321 243 Q381 227 396 152 Q334 196 256 206 Z'/><path stroke-width='9' fill='#FFF6C7' d='M239 234 L176 206 Q182 270 239 234 M273 234 L336 206 Q330 270 273 234'/><path stroke-width='9' fill='#FF8031' d='M227 278 Q256 241 285 278 L256 322 Z'/></g><path fill='#FFF28C' d='M256 78 Q288 137 256 174 Q224 137 256 78 M194 269 Q210 287 223 291 L234 317 Q207 310 194 269 M318 269 Q302 287 289 291 L278 317 Q305 310 318 269'/><path fill='#140F1C' d='M193 216 L223 227 Q211 255 193 216 M319 216 L289 227 Q301 255 319 216'/></svg>"
+    }
+  ]
+}

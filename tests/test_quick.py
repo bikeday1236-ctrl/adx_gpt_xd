@@ -62,6 +62,24 @@ class Fast(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(out["frames"], 60)
             self.assertEqual(probe(out["path"])["duration"], 4)
 
+    async def test_catrabbit(self):
+        req = "зделай 2д видео кодом 4секунды котокроль едет на машине"
+        self.assertEqual(intent(req), "video")
+        self.assertIsNone(drive.match(req + " по лесу", 4, "video", "horizontal"))
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.bot, "art_once", AsyncMock()) as ai:
+            p, out = await self.bot.quick_render(Job(), req, "video", folder, preview=True)
+            ai.assert_not_awaited()
+            self.assertEqual(probe(out["path"])["duration"], 4)
+            self.assertIn("#f19bad", next(o["svg"] for o in p["layers"] if o["id"] == "head"))
+
+    async def test_timeout_retry(self):
+        with patch.object(
+            self.bot, "complete", AsyncMock(side_effect=[ApiError("timeout", 408), {"content": SVG}])
+        ) as api:
+            self.assertEqual(await self.bot.art_once("svg", "test"), SVG)
+            self.assertTrue(api.await_args.kwargs["plain_art"])
+            self.assertEqual(api.await_count, 2)
+
     async def test_no_motion_retry(self):
         with (
             tempfile.TemporaryDirectory() as folder,

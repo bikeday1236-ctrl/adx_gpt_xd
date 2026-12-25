@@ -1232,7 +1232,7 @@ async def complete(
                 return reply
             raise ApiError("API-ключи недоступны или исчерпан лимит.")
     except asyncio.TimeoutError:
-        raise ApiError("Модель не ответила вовремя. Попробуй ещё раз.")
+        raise ApiError("Модель не ответила вовремя. Попробуй ещё раз.", 408)
     except aiohttp.ClientError as e:
         log.error("З'єднання: %s", type(e).__name__)
         raise ApiError("Сервер модели недоступен.")
@@ -1536,9 +1536,14 @@ async def art_once(
                 {"type": "image_url", "image_url": {"url": data_url(x, "image/png")}} for x in images
             ]
         messages += [{"role": "assistant", "content": previous}, {"role": "user", "content": content}]
-    text = clean((await complete(messages, art=True)).get("content"))
+    try:
+        text = clean((await complete(messages, art=True)).get("content"))
+    except ApiError as exc:
+        if previous or exc.status not in (408, 504, 524):
+            raise
+        text = ""
     if not text and not previous:
-        log.warning("Пустая сцена, повтор без потока и дополнительных параметров")
+        log.warning("Нет кода сцены, повтор без потока и дополнительных параметров")
         text = clean((await complete(messages, art=True, plain_art=True)).get("content"))
     if not text:
         raise ApiError("Модель не прислала код сцены. Проверь ART_MODEL или DEEP_MODEL на хостинге.")
@@ -3882,7 +3887,12 @@ async def edit_tooken_photo(message, bot, folder, job, source, request):
 async def handle(message: Message, request: str, bot: Bot, deep: bool = False, force_photo=False) -> None:
     user_id = message.from_user.id if message.from_user else message.chat.id
     if user_id in busy or len(busy) >= MAX_PARALLEL * 3:
-        await message.reply("Подожди, я ещё занят. /stop — остановить.")
+        current = JOBS.get(user_key(message))
+        if current:
+            elapsed = int(asyncio.get_running_loop().time() - current.started)
+            await message.reply(f"Запрос уже выполняется · {current.status} · {elapsed} с. Повторять не нужно.")
+        else:
+            await message.reply("Сейчас занят. Дождись завершения текущей задачи.")
         return
     key = user_key(message)
     source = photo_edit_source(message, request, force_photo)

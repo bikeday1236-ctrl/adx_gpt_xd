@@ -175,9 +175,17 @@ def wheels(x):
     </g>""")
 
 
-def plan(duration, kind="video", cat=False, blue=False, sound=True):
+def plan(duration, kind="video", cat=False, blue=False, sound=True, catrabbit=False):
     head = HEAD
-    if cat:
+    if catrabbit:
+        head = head.replace("Q437 149 457 70Q511 86 533 134", "C417 104 369 46 421 48Q464 43 533 134")
+        head = head.replace("L650 70Q670 116 642 172", "C615 52 633 37 663 49Q694 67 642 172")
+        head = head.replace(
+            "Q467 129 471 101Q502 120 510 147M612 137L644 99Q646 129 633 151",
+            "Q400 67 424 70Q445 70 510 147M612 137Q647 53 660 75Q673 91 633 151",
+        )
+        head = head.replace("#a53d51", "#f19bad")
+    if cat or catrabbit:
         head = head.replace("#ff9246", "#9e98bf").replace("#ffce68", "#dfd4ee").replace("#ed5533", "#665582")
         head += '<path d="M520 251L435 244M525 260L446 275M660 264L704 253M652 271L693 280" stroke="#352343" stroke-width="4"/>'
     body = BODY
@@ -263,19 +271,23 @@ def match(request, duration, kind, fmt):
         return None
     prompt = request.lower().replace("ё", "е")
     if not (
-        re.search(r"\b(фурри|фури|лис|лиса|лисичка|лисенок|кот|котик|кошка|котенок|furry|fox|cat)\b", prompt)
+        re.search(
+            r"\b(фурри|фури|лис|лиса|лисичка|лисенок|кот|котик|кошка|котенок|котокроль|furry|fox|cat)\b", prompt
+        )
         and re.search(r"\b(едет|катается|мчится|гонит|за рулем|ведет|водит|drives|driving)\b", prompt)
         and re.search(r"\b(машин[аеуы]|автомобил[яье]|авто|кабриолет[ае]?|car)\b", prompt)
     ):
         return None
     rest = re.sub(
-        r"\b(?:без звука|со звуком|на закате|вдоль моря|у моря|за рулем|вид сбоку|16:9|2d)\b", "", prompt
+        r"\b(?:без звука|со звуком|на закате|вдоль моря|у моря|за рулем|вид сбоку|16:9|2[дd]|кодом)\b",
+        "",
+        prompt,
     )
     rest = re.sub(r"\d+(?:[.,]\d+)?\s*(?:секунд[уы]?|сек|с|seconds?|s)\b", "", rest)
     if re.search(r"[^а-яa-z\s.,!\-]", rest):
         return None
     allowed = """сделай зделай создай сгенерируй нарисуй анимируй видео ролик анимацию гиф мультик мне пожалуйста где как
-    фурри фури лис лиса лисичка лисенок кот котик кошка котенок едет катается мчится гонит ведет водит на по в
+    фурри фури лис лиса лисичка лисенок кот котик кошка котенок котокроль едет катается мчится гонит ведет водит на по в
     машине машина машины машину автомобиле автомобиль автомобиля авто кабриолете кабриолет кабриолета дороге
     красной красном красную красный синей синем синюю синий горизонтальное мультяшное мультяшный мультяшная
     make a video of furry fox cat drives driving car red blue gif""".split()
@@ -285,6 +297,7 @@ def match(request, duration, kind, fmt):
         duration,
         kind,
         cat=bool(re.search(r"\b(кот|кош|cat)", prompt)),
+        catrabbit="котокроль" in prompt,
         blue=bool(re.search(r"\b(син|blue)", prompt)),
         sound="без звука" not in prompt,
     )

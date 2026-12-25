@@ -114,3 +114,47 @@ class Job:
                     except ProcessLookupError:
                         pass
                     await proc.wait()
+
+
+class RequestQueue:
+    """One FIFO per sender. Register before any network await, remove in finally."""
+
+    def __init__(self, per_user=6, capacity=100):
+        self.lanes = {}
+        self.per_user = per_user
+        self.capacity = capacity
+
+    def add(self, uid, key):
+        if len(self.lanes.get(uid, ())) >= self.per_user:
+            raise ApiError(
+                f"У тебя уже {self.per_user} запросов. Проверь /progress или отмени ожидающие через /stop queue."
+            )
+        if sum(map(len, self.lanes.values())) >= self.capacity:
+            raise ApiError("Сейчас очередь заполнена. Повтори запрос позже.")
+        job = Job()
+        job.uid, job.key = uid, key
+        job.ready = asyncio.Event()
+        line = self.lanes.setdefault(uid, [])
+        line.append(job)
+        self._update(line)
+        return job
+
+    @staticmethod
+    def _update(line):
+        for index, job in enumerate(line):
+            if index:
+                job.status = f"В очереди · запросов перед тобой: {index}"
+            elif not job.ready.is_set():
+                job.status = "В очереди"
+                job.ready.set()
+
+    def done(self, job):
+        line = self.lanes[job.uid]
+        line.remove(job)
+        if line:
+            self._update(line)
+        else:
+            del self.lanes[job.uid]
+
+    def matching(self, uid, key):
+        return [job for job in self.lanes.get(uid, ()) if job.key == key and not job.cancelled]

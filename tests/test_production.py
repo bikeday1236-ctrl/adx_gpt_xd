@@ -110,7 +110,7 @@ class Production(unittest.IsolatedAsyncioTestCase):
         req = "зделай видео 3д котокроль едет на машине 1с и смонтируй в чб"
         artist_started, editor_started = asyncio.Event(), asyncio.Event()
 
-        async def artist(system, prompt, *args):
+        async def artist(system, prompt, *args, **kwargs):
             self.assertIn("world3d", system)
             self.assertEqual(prompt, req)
             artist_started.set()

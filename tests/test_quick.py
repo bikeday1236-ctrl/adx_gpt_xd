@@ -135,9 +135,14 @@ class Fast(unittest.IsolatedAsyncioTestCase):
 
     async def test_timeout(self):
         self.assertEqual(self.bot.QUICK_SECONDS, 450)
+
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(1)
+
         with (
             patch.object(self.bot, "QUICK_SECONDS", 0.05),
-            patch.object(self.bot, "semaphore", asyncio.Semaphore(0)),
+            patch.object(self.bot, "COOLDOWN", 0),
+            patch.object(self.bot, "quick_send", slow),
             patch.object(self.bot, "art_once", AsyncMock()) as ai,
         ):
             await asyncio.wait_for(self.bot.handle(self.m, "кот", None, force_photo=True), 1)

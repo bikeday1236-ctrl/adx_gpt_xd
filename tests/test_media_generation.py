@@ -77,7 +77,8 @@ class Generation(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first["stream"])
         self.assertNotIn("stream", second)
         self.assertEqual(second["model"], first["model"])
-        self.assertEqual(second["messages"], first["messages"])
+        self.assertEqual(second["messages"][1:], first["messages"][1:])
+        self.assertIn(first["messages"][0]["content"], second["messages"][0]["content"])
         self.assertEqual(first["reasoning_effort"], second["reasoning_effort"])
         self.assertIn(first["reasoning_effort"], ("max", "xhigh"))
 

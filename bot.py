@@ -40,10 +40,10 @@ from aiogram.types import (
 )
 
 from chat_import import ImportIssue, import_group
-from editor import production, quick, scene3d
+from editor import production, provider, quick, scene3d
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
-from editor.jobs import Job
+from editor.jobs import Job, RequestQueue
 from editor.legacy import (
     FX_NAMES,
     FX_VARS,
@@ -94,7 +94,7 @@ ART_ROUNDS = int(os.getenv("ART_ROUNDS") or 0)  # сколько раз посм
 TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
 TIMEOUT = int(os.getenv("TIMEOUT") or 120)
 DEEP_TIMEOUT = int(os.getenv("DEEP_TIMEOUT") or 300)
-MAX_PARALLEL = int(os.getenv("MAX_PARALLEL") or 3)
+MAX_PARALLEL = max(1, int(os.getenv("MAX_PARALLEL") or 3))
 RUN_SECONDS = int(os.getenv("RUN_SECONDS") or 0)  # 0 = без обмеження
 
 # (ключ, адрес, модель); второй провайдер по умолчанию тот же, что первый
@@ -181,6 +181,8 @@ HELP = (
     "/members — участники группы, /members 2 — следующая страница\n"
     "/history — настройки хранения для администраторов\n"
     "/presets — стили, форматы и примеры монтажа\n"
+    "/progress — ход работы и очередь в этой теме\n"
+    "/stop — остановить текущую задачу, /stop queue — убрать ожидающие, /stop all — отменить всё в этой теме\n"
     "/забудь — удалить твои сообщения из памяти бота\n"
     "/help — справка"
 )
@@ -188,7 +190,9 @@ HELP = (
 log = logging.getLogger("adhgpt")
 dp = Dispatcher()
 semaphore = asyncio.Semaphore(MAX_PARALLEL)
-busy: set[int] = set()  # лише в пам'яті, нічого не зберігається
+request_queue = RequestQueue()
+busy = request_queue.lanes
+ACTIVE_JOB = ContextVar("active_job", default=None)
 
 
 try:
@@ -715,8 +719,10 @@ async def load_archive(message, bot):
     if import_lock.locked() or uid in busy:
         return await message.reply("Уже идёт обработка. Проверь /progress.")
     async with import_lock:
-        busy.add(uid)
-        job = JOBS[key] = Job()
+        try:
+            job = JOBS[key] = request_queue.add(uid, key)
+        except ApiError as exc:
+            return await message.reply(str(exc))
         status = updater = None
         try:
             status = await message.reply("Открываю result.json на сервере…")
@@ -756,8 +762,8 @@ async def load_archive(message, bot):
                 "Не удалось завершить импорт. Проверь JSON и место на диске. Повторный импорт пропускает записанные сообщения."
             )
         finally:
-            busy.discard(uid)
             JOBS.pop(key, None)
+            request_queue.done(job)
             await clear_status(status, updater)
 
 
@@ -863,18 +869,10 @@ last_request: dict[int, float] = {}
 warned: set[int] = set()
 
 
-def is_request(message: Message) -> bool:
-    text = message.text or message.caption or ""
-    if CMD.match(text) or PHOTO_CMD.match(text) or re.match(r"^/(?:members|find)\b", text):
-        return True
-    if message.photo and not message.caption:
-        return False
-    return message.chat.type == "private" and not text.startswith("/")
-
-
 @dp.message.outer_middleware()
 async def cooldown(handler, message: Message, data):
-    if message.from_user and is_request(message):
+    # Generation requests wait for their turn inside run_queued instead of being discarded.
+    if message.from_user and re.match(r"^/(?:members|find)\b", message.text or ""):
         uid = message.from_user.id
         left = last_request.get(uid, float("-inf")) + COOLDOWN - time.monotonic()
         if left > 0:
@@ -1121,6 +1119,8 @@ def reply_delta(choice):
         raise ValueError("Неверный формат сообщения")
     if choice.get("finish_reason") == "content_filter" or delta.get("refusal"):
         raise ApiError("Фильтр модели отклонил запрос.")
+    if choice.get("finish_reason") in ("error", "failed") or choice.get("error"):
+        raise provider.failure(choice.get("error") or choice.get("finish_reason"))
     return {**delta, "content": visible_text(delta.get("content", choice.get("text")))}
 
 
@@ -1141,7 +1141,7 @@ async def read_reply(resp) -> dict:
         if not isinstance(body, dict):
             raise ValueError("Нужен ответ JSON")
         if body.get("error"):
-            raise ApiError("Сервер модели вернул ошибку.", 502)
+            raise provider.failure(body["error"])
         return reply_delta((body.get("choices") or [{}])[0])
     parts, finished = [], False
     functions = {}
@@ -1154,9 +1154,14 @@ async def read_reply(resp) -> dict:
             break
         if not data:
             continue
-        event = json.loads(data)
-        if event.get("error"):
-            raise ApiError("Модель оборвала ответ с ошибкой.", 502)
+        try:
+            event = json.loads(data)
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise ApiError("Поток ответа повреждён.", 502) from exc
+        if not isinstance(event, dict):
+            raise ApiError("Провайдер прислал неполный ответ.", 502)
+        if event.get("error") or event.get("type") == "error":
+            raise provider.failure(event.get("error") or event)
         for choice in event.get("choices") or []:
             if choice.get("index", 0) != 0:
                 continue
@@ -1174,7 +1179,30 @@ async def read_reply(resp) -> dict:
     return {"content": "".join(parts), "tool_calls": [{"function": fn} for fn in functions.values()]}
 
 
+async def retry_notice(stage):
+    job = ACTIVE_JOB.get()
+    if job:
+        job.status = stage
+    log.warning("%s", stage)
+    await asyncio.sleep(0.75)
+
+
 async def complete(
+    messages, deep=False, tools=None, art=False, *, selected=None, plain_art=False, creative=False
+):
+    # Retry a failed inference only. Telegram delivery and tool execution stay outside this loop.
+    for attempt in range(2):
+        try:
+            return await complete_once(
+                messages, deep, tools, art, selected=selected, plain_art=plain_art, creative=creative
+            )
+        except ApiError as exc:
+            if art or attempt or exc.status not in provider.TRANSIENT:
+                raise
+            await retry_notice("Связь с моделью прервалась · повторяю запрос 2/2")
+
+
+async def complete_once(
     messages: list,
     deep: bool = False,
     tools: list | None = None,
@@ -1201,7 +1229,10 @@ async def complete(
                 plain = {"model": model, "messages": messages}
                 if art or creative:
                     tries = production.production_payloads(
-                        plain, tools, art and not plain_art, ART_MAX_TOKENS if art else None
+                        plain,
+                        tools,
+                        art and not plain_art and provider.stream_allowed(url, model),
+                        ART_MAX_TOKENS if art else None,
                     )
                 else:
                     full = {**plain, "temperature": TEMPERATURE, "reasoning_effort": "high" if deep else "low"}
@@ -1218,7 +1249,16 @@ async def complete(
                     ) as resp:
                         status = resp.status
                         if status == 200:
-                            reply = await read_reply(resp)
+                            try:
+                                reply = await read_reply(resp)
+                            except ApiError as exc:
+                                if payload.get("stream") and exc.status in provider.TRANSIENT:
+                                    provider.pause_stream(url, model)
+                                raise
+                            except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError) as exc:
+                                if payload.get("stream"):
+                                    provider.pause_stream(url, model)
+                                raise ApiError("Прервалась передача ответа модели.", 502) from exc
                             if art or creative:
                                 log.info(
                                     "Модель %s приняла effort=%s",
@@ -1228,6 +1268,12 @@ async def complete(
                         else:
                             detail = (await resp.text())[:600].lower()
                             log.warning("Ключ %s: HTTP %s", number, status)
+                            if status in provider.TRANSIENT:
+                                cause = provider.failure(detail)
+                                if cause.status not in provider.TRANSIENT:
+                                    raise cause
+                                if payload.get("stream"):
+                                    provider.pause_stream(url, model)
                             if status in (400, 422) and (art or creative):
                                 if re.search(r"content_filter|moderation|safety policy", detail):
                                     raise ApiError("Фильтр модели отклонил запрос.", status)
@@ -1241,8 +1287,10 @@ async def complete(
                         break
                 if status in (502, 503, 504, 524) and number < len(PROVIDERS):
                     continue
-                if status in (401, 403, 429):
+                if status in (401, 403, 429) and number < len(PROVIDERS):
                     continue
+                if status in (401, 402, 403, 429):
+                    raise provider.failure(status)
                 if status != 200:
                     raise ApiError(f"Сервер модели вернул ошибку (HTTP {status}).", status)
                 return reply
@@ -1251,7 +1299,7 @@ async def complete(
         raise ApiError("Модель не ответила вовремя. Попробуй ещё раз.", 408)
     except aiohttp.ClientError as e:
         log.error("З'єднання: %s", type(e).__name__)
-        raise ApiError("Сервер модели недоступен.")
+        raise ApiError("Сервер модели недоступен.", 502)
     except (KeyError, IndexError, TypeError, ValueError):
         raise ApiError("Непонятный ответ от сервера модели.")
 
@@ -1532,19 +1580,14 @@ REVIEW = (
 )
 
 
-async def art_ask(*args, **kwargs) -> str:
-    try:
-        return await art_once(*args, **kwargs)
-    except ApiError as e:
-        if e.status not in (500, 502, 503, 504, 524):
-            raise
-        log.warning("HTTP %s при рисовании, повторяю", e.status)
-        await asyncio.sleep(3)
-        return await art_once(*args, **kwargs)
-
-
 async def art_once(
-    system: str, prompt: str, previous: str | None = None, feedback: str = "", images: list | None = None
+    system: str,
+    prompt: str,
+    previous: str | None = None,
+    feedback: str = "",
+    images: list | None = None,
+    *,
+    optional=False,
 ) -> str:
     messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     if images and not previous:
@@ -1561,12 +1604,26 @@ async def art_once(
     try:
         text = clean((await complete(messages, art=True)).get("content"))
     except ApiError as exc:
-        if previous or exc.status not in (408, 504, 524):
+        if optional or exc.status not in provider.TRANSIENT:
             raise
         text = ""
-    if not text and not previous:
-        log.warning("Нет кода сцены, повтор без потока")
-        text = clean((await complete(messages, art=True, plain_art=True)).get("content"))
+    if not text and not optional:
+        await retry_notice("Не получил сцену целиком · повторяю без потока 2/2")
+        retry = [dict(messages[0]), *messages[1:]]
+        retry[0]["content"] += (
+            "\nВыдай компактный, но полностью законченный результат в исходном формате. "
+            "Сохрани главного героя, действие, длительность и движение камеры. "
+            "Упрости второстепенные детали, если нужно. Без пояснений."
+        )
+        try:
+            text = clean((await complete(retry, art=True, plain_art=True)).get("content"))
+        except ApiError as exc:
+            if exc.status not in provider.TRANSIENT:
+                raise
+            raise ApiError(
+                "После двух попыток модель не передала сцену целиком. Проверь модель для сцен в /adx_model.",
+                exc.status,
+            ) from exc
     if not text:
         model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
         raise ApiError(f"Не получил код сцены от {model}. Проверь модель для генерации в /adx_model.")
@@ -1629,7 +1686,7 @@ async def refine(system: str, task: str, source: str, shots: list, build, reques
         if request and request not in note:
             note = f"Сохрани цель правки: {request}\n" + note
         try:
-            answer = await art_ask(system, task, source, note + HOW_TO_EDIT, shots)
+            answer = await art_once(system, task, source, note + HOW_TO_EDIT, shots)
             if not PATCH.search(answer):
                 if answer.strip(" .!`").upper() in ("OK", "ОК") and not (request and number == 0):
                     break
@@ -1674,7 +1731,7 @@ async def svg_draw(
             raise ApiError("Не смог внести правку, попробуй описать точнее.")
         return better, new_source
 
-    answer = await art_ask(SVG_SYSTEM, prompt, images=refs)
+    answer = await art_once(SVG_SYSTEM, prompt, images=refs)
     for attempt in range(2):
         try:
             image, shots = await build(answer)
@@ -1683,7 +1740,7 @@ async def svg_draw(
             log.warning("SVG не отрисовался: %s", e)
             if attempt == 1:
                 raise ApiError("Модель не смогла нарисовать, попробуй ещё раз.")
-            answer = await art_ask(
+            answer = await art_once(
                 SVG_SYSTEM,
                 prompt,
                 answer[-60000:],
@@ -1919,7 +1976,7 @@ async def make_animation(
     else:
         for attempt in range(2):
             try:
-                source = await art_ask(system, prompt)
+                source = await art_once(system, prompt)
                 scene, shots = await build(source)
                 break
             except Exception as e:
@@ -2167,8 +2224,8 @@ async def forget(message: Message):
         db.execute("DELETE FROM topic_notes WHERE chat = ?", (message.chat.id,))
     notes_revision[message.chat.id] += 1
     STORE.forget(user_key(message))
-    for k, job in list(JOBS.items()):
-        if k[:2] == user_key(message)[:2]:
+    for job in list(busy.get(message.from_user.id, ())):
+        if job.key[:2] == user_key(message)[:2]:
             job.stop()
     for cache in (dialog, recent_media, last_art, PROJECTS):
         for key in list(cache):
@@ -3311,7 +3368,7 @@ async def stage_upload(m):
     if len(incoming) + len(project["items"]) > 10 or any((f.file_size or 0) > MEDIA_LIMIT for _, f in incoming):
         await m.reply("Ничего не добавлено. Максимум 10 файлов до 20 МБ каждый.")
         return True
-    if user_key(m) in JOBS:
+    if request_queue.matching(user_key(m)[1], user_key(m)):
         await m.reply("Дождись окончания рендера перед добавлением файлов.")
         return True
     project["items"].extend(incoming)
@@ -3347,7 +3404,7 @@ async def studio_render(message, bot, project, request, command, job):
             files,
             folder,
             meta,
-            partial(complete, creative=True, selected=reply_model(message.chat.id)),
+            partial(complete, creative=True, selected=ART_SELECTION.get()),
             bool(VISION_MODEL),
             transcribe,
             int(os.getenv("STUDIO_CALLS") or 14),
@@ -3471,15 +3528,22 @@ async def studio_command(message: Message, bot: Bot):
     if command == "fx":
         return await message.reply(FX_HELP + "\n" + GUIDE["fx"])
     if command in ("progress", "stop"):
-        job = JOBS.get(key)
-        if not job:
-            return await message.reply("Сейчас нет активного рендера.")
+        jobs = request_queue.matching(uid, key)
+        if not jobs:
+            return await message.reply("В этой теме нет активных запросов.")
         if command == "stop":
-            job.stop()
+            if request.lower() in ("queue", "all"):
+                targets = [j for j in jobs if request.lower() == "all" or not j.ready.is_set()]
+                for job in targets:
+                    job.stop()
+                return await message.reply(f"Отменено запросов: {len(targets)}.")
+            jobs[0].stop()
+            if not jobs[0].ready.is_set():
+                await message.reply("Запрос снят с очереди.")
             return
-        return await message.reply(job.status)
-    if uid in busy:
-        return await message.reply("Дождись окончания обработки или нажми /stop.")
+        return await message.reply(f"{jobs[0].status} · ещё в этой теме: {len(jobs) - 1}")
+    if uid in busy and command not in ("preview", "render", "original", "sheet", "range", "cutout"):
+        return await message.reply("Идёт обработка. Проверь /progress или останови задачу через /stop.")
     if command == "clear":
         PROJECTS.pop(key, None)
         STORE.clear(key)
@@ -3526,74 +3590,49 @@ async def studio_command(message: Message, bot: Bot):
             if not any("text" in l for l in plan["layers"]):
                 return await message.reply("В проекте нет титров.")
         return await message.reply_document(BufferedInputFile(data, name))
-    if len(busy) >= MAX_PARALLEL * 3:
-        return await message.reply("Очередь заполнена. Повтори чуть позже.")
-    busy.add(uid)
-    status = updater = None
-    job = JOBS[key] = Job()
-    model_token = ART_SELECTION.set(reply_model(message.chat.id))
-    try:
-        async with asyncio.timeout_at(job.started + QUICK_SECONDS):
-            status = await message.reply(job.status)
-            updater = asyncio.create_task(update_status(status, job))
-        async with asyncio.timeout_at(job.started + QUICK_SECONDS), semaphore:
-            if command == "cutout":
-                job.status = "Удаляю фон"
-                items = (
-                    media_of(message)
-                    or media_of(message.reply_to_message)
-                    or (project["items"] if project else [])
-                )
-                if not items:
-                    raise ApiError("Ответь на фото командой /cutout или /cutout #00FF00.")
-                with tempfile.TemporaryDirectory() as folder:
-                    args = {"remove_bg": "auto"}
-                    if request == "edge":
-                        args["remove_bg"] = "edge"
-                    elif rgb_hex(request, None):
-                        args.update(remove_bg="chroma", key_color=request)
-                    await send_cutout(message, args, await download(items, bot, folder), folder)
-                return
-            if message.document:
-                doc = message.document
-                ext = os.path.splitext(doc.file_name or "")[1].lower()
-                if ext not in (".json", ".srt", ".ass") or not 0 < (doc.file_size or 0) <= LIMIT:
-                    raise ApiError("Прикрепи JSON, SRT или ASS до 350 КБ.")
-                raw = io.BytesIO()
-                await bot.download(doc, destination=raw)
-                request = raw.getvalue().decode("utf-8-sig").strip()
-                if ext != ".json":
-                    layers = subtitles(request)
-                    if project["plans"]:
-                        request = json.dumps({"actions": [dict(op="add", data=l) for l in layers]})
-                    else:
-                        request = json.dumps({"duration": max(l["end"] for l in layers), "layers": layers})
-                if not request.startswith("{"):
-                    raise ApiError("Ожидаю объект JSON.")
-            await studio_render(message, bot, project, request, command, job)
-    except asyncio.CancelledError:
-        if not job.cancelled:
-            raise
-        await message.reply("Обработка остановлена. Предыдущий план сохранён.")
-    except (ApiError, ValueError) as e:
-        await message.reply("Не удалось собрать проект. " + str(e)[:450])
-    except TimeoutError:
-        await message.reply("Истекло время на этапе «" + job.status + "». Прошлая версия сохранена.")
-    except Exception:
-        log.exception("Ошибка студии")
-        await message.reply("Проверь параметры проекта. Предыдущая версия сохранена.")
-    finally:
-        ART_SELECTION.reset(model_token)
-        JOBS.pop(key, None)
-        busy.discard(uid)
-        await clear_status(status, updater)
+    await run_queued(
+        message, QUICK_SECONDS, partial(run_studio, message, bot, project, request, command), studio=True
+    )
+
+
+async def run_studio(message, bot, project, request, command, job):
+    if command == "cutout":
+        job.status = "Удаляю фон"
+        items = media_of(message) or media_of(message.reply_to_message) or (project["items"] if project else [])
+        if not items:
+            raise ApiError("Ответь на фото командой /cutout или /cutout #00FF00.")
+        with tempfile.TemporaryDirectory() as folder:
+            args = {"remove_bg": "auto"}
+            if request == "edge":
+                args["remove_bg"] = "edge"
+            elif rgb_hex(request, None):
+                args.update(remove_bg="chroma", key_color=request)
+            await send_cutout(message, args, await download(items, bot, folder), folder)
+        return
+    if message.document:
+        doc = message.document
+        ext = os.path.splitext(doc.file_name or "")[1].lower()
+        if ext not in (".json", ".srt", ".ass") or not 0 < (doc.file_size or 0) <= LIMIT:
+            raise ApiError("Прикрепи JSON, SRT или ASS до 350 КБ.")
+        raw = io.BytesIO()
+        await bot.download(doc, destination=raw)
+        request = raw.getvalue().decode("utf-8-sig").strip()
+        if ext != ".json":
+            layers = subtitles(request)
+            if project["plans"]:
+                request = json.dumps({"actions": [dict(op="add", data=l) for l in layers]})
+            else:
+                request = json.dumps({"duration": max(l["end"] for l in layers), "layers": layers})
+        if not request.startswith("{"):
+            raise ApiError("Ожидаю объект JSON.")
+    await studio_render(message, bot, project, request, command, job)
 
 
 async def agent(message: Message, request: str, bot: Bot, folder: str, deep: bool) -> None:
     reply = message.reply_to_message
     key = user_key(message)
     group = message.chat.type != "private"
-    selected = reply_model(message.chat.id)
+    selected = ART_SELECTION.get() if ACTIVE_JOB.get() else reply_model(message.chat.id)
     simple_edit = SIMPLE_EDIT.fullmatch(request.strip())
     montage = bool(simple_edit or MUST_EDIT.search(request))
     kind = "normal"
@@ -3624,8 +3663,10 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         return
     items = media_of(message) + media_of(reply)
     if not items and (montage or WANTS.search(request) or re.search(r"фот|эти|это видео", request, re.I)):
+        current = ACTIVE_JOB.get()
         fresh_items = sorted(
-            (m for t, m in recent_media.get(key, []) if time.time() - t < 900), key=lambda m: m.message_id
+            current.sources if current else [m for t, m in recent_media.get(key, []) if time.time() - t < 900],
+            key=lambda m: m.message_id,
         )
         seen = set()
         for m in fresh_items:
@@ -3749,7 +3790,7 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
     if editing:
         system += " Второй агент смонтирует твой ролик. Создай весь исходный видеоряд с нужным действием. Не встраивай титры, монтажные фильтры и переходы."
     source_format = "JSON объекта world3d" if is3d else "SVG"
-    # Time spent in the queue and on optional photo generation is already on the clock.
+    # The execution budget starts after admission. Leave time for rendering and delivery.
     loop = asyncio.get_running_loop()
     deadline = job.started + QUICK_SECONDS
     reserve = 25 if kind == "png" else min(280, 45 + seconds * (5 if preview or fast else 17))
@@ -3772,7 +3813,9 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                     )
                     if editing and not attempt:
                         job.status += " · монтажёр готовит план"
-                    answer = await art_once(system, request[:3000], previous, feedback, images)
+                    answer = await art_once(
+                        system, request[:3000], previous, feedback, images, optional=best is not None
+                    )
                     if best and answer.strip().upper() == "OK":
                         break
                     previous, images = answer[:60000], None
@@ -3802,7 +3845,7 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                     concerns.append("Двигается один слой. Анимируй отдельные части героя и окружение.")
                 if best is None or len(concerns) <= best[0]:
                     best = (len(concerns), plan)
-                if preset or attempt or not (VISION_MODEL or concerns):
+                if preset or attempt or not (VISION_MODEL or concerns) or deadline - loop.time() - reserve < 20:
                     break
                 feedback = " ".join(concerns)
                 if VISION_MODEL:
@@ -3817,6 +3860,7 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
         except (ValueError, ET.ParseError, OverflowError, ApiError) as exc:
             if isinstance(exc, ApiError) and (
                 not previous
+                or exc.status is not None
                 or any(
                     k in str(exc)
                     for k in ("время обработки", "Обработчик остановлен", "кодирования", "FFmpeg", "Фильтр")
@@ -4023,15 +4067,6 @@ async def edit_tooken_photo(message, bot, folder, job, source, request):
 
 
 async def handle(message: Message, request: str, bot: Bot, deep: bool = False, force_photo=False) -> None:
-    user_id = message.from_user.id if message.from_user else message.chat.id
-    if user_id in busy or len(busy) >= MAX_PARALLEL * 3:
-        current = JOBS.get(user_key(message))
-        if current:
-            elapsed = int(asyncio.get_running_loop().time() - current.started)
-            await message.reply(f"Запрос уже выполняется · {current.status} · {elapsed} с. Повторять не нужно.")
-        else:
-            await message.reply("Сейчас занят. Дождись завершения текущей задачи.")
-        return
     key = user_key(message)
     source = photo_edit_source(message, request, force_photo)
     kind = "png" if force_photo else None
@@ -4048,45 +4083,83 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
             and re.search(r"эт[иоу]|референс|исходник|прислан|с фото|на фото|по фото|из них", request, re.I)
         ):
             kind = None
-    busy.add(user_id)
-    job = JOBS[key] = Job()
-    model_token = ART_SELECTION.set(reply_model(message.chat.id))
-    status = updater = None
+    duration = (
+        QUICK_SECONDS
+        if source or kind or WANTS.search(request) or production.creative(request)
+        else 300
+        if deep
+        else 150
+    )
+
+    async def work(job):
+        with tempfile.TemporaryDirectory() as folder:
+            if source:
+                await edit_tooken_photo(message, bot, folder, job, source, request)
+            elif kind:
+                await quick_send(message, request, kind, folder, job, force_photo=force_photo)
+            else:
+                job.status = "Обрабатываю запрос"
+                await agent(message, request, bot, folder, deep)
+
+    await run_queued(message, duration, work)
+
+
+async def run_queued(message, duration, work, *, studio=False):
+    key = user_key(message)
+    uid = key[1] or key[0]
+    model = reply_model(message.chat.id)
     try:
-        job.deadline = asyncio.timeout(
-            QUICK_SECONDS
-            if source or kind or WANTS.search(request) or production.creative(request)
-            else 150
-            if not deep
-            else 300
-        )
-        async with job.deadline:
-            status = await message.reply(job.status)
-            updater = asyncio.create_task(update_status(status, job))
-            async with semaphore:
-                with tempfile.TemporaryDirectory() as folder:
-                    if source:
-                        await edit_tooken_photo(message, bot, folder, job, source, request)
-                    elif kind:
-                        await quick_send(message, request, kind, folder, job, force_photo=force_photo)
-                    else:
-                        job.status = "Обрабатываю запрос"
-                        await agent(message, request, bot, folder, deep)
+        job = request_queue.add(uid, key)
+    except ApiError as exc:
+        return await message.reply(str(exc))
+    status = updater = None
+    model_token = ART_SELECTION.set(model)
+    job_token = ACTIVE_JOB.set(job)
+    try:
+        job.sources = [m for t, m in recent_media.get(key, []) if time.time() - t < 900]
+        status = await message.reply(job.status)
+        updater = asyncio.create_task(update_status(status, job))
+        await job.ready.wait()
+        JOBS[key] = job
+        if not studio and COOLDOWN > 0:
+            left = last_request.get(uid, float("-inf")) + COOLDOWN - time.monotonic()
+            if left > 0:
+                job.status = f"В очереди · пауза {math.ceil(left)} с"
+                await asyncio.sleep(left)
+        if semaphore.locked():
+            job.status = "Ожидаю свободное место для обработки"
+        async with semaphore:
+            job.started = asyncio.get_running_loop().time()
+            if not studio:
+                last_request[uid] = time.monotonic()
+            job.deadline = asyncio.timeout_at(job.started + duration)
+            async with job.deadline:
+                job.status = "Подготавливаю проект" if studio else "Начинаю обработку"
+                await work(job)
     except asyncio.CancelledError:
         if not job.cancelled:
             raise
-        await message.reply("Запрос остановлен.")
+        if job.ready.is_set():
+            await message.reply("Запрос остановлен.")
     except TimeoutError:
-        await message.reply("Лимит ожидания истёк. Остановил задачу на этапе «" + job.status + "».")
-    except ApiError as e:
-        await message.reply(str(e))
+        await message.reply(f"Лимит ожидания истёк на этапе «{job.status}».")
+    except ApiError as exc:
+        await message.reply(str(exc)[:450])
+    except ValueError as exc:
+        if studio:
+            await message.reply("Не удалось собрать проект. " + str(exc)[:450])
+        else:
+            log.exception("Ошибка обработки")
+            await message.reply(f"Не получилось завершить этап «{job.status}».")
     except Exception:
         log.exception("Ошибка обработки")
-        await message.reply("Не получилось завершить этап «" + job.status + "».")
+        await message.reply(f"Не получилось завершить этап «{job.status}».")
     finally:
+        ACTIVE_JOB.reset(job_token)
         ART_SELECTION.reset(model_token)
-        JOBS.pop(key, None)
-        busy.discard(user_id)
+        if JOBS.get(key) is job:
+            JOBS.pop(key)
+        request_queue.done(job)
         await clear_status(status, updater)
 
 

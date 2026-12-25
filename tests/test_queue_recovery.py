@@ -1,0 +1,250 @@
+import asyncio
+import os
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from editor import provider
+from editor.jobs import RequestQueue
+from editor.legacy import ApiError
+
+
+def message(uid=401, chat=500, text="request"):
+    return NS(
+        from_user=NS(id=uid),
+        chat=NS(id=chat, type="group"),
+        text=text,
+        caption=None,
+        reply_to_message=None,
+        reply=AsyncMock(return_value=AsyncMock()),
+        document=None,
+    )
+
+
+class QueueRecovery(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        with patch.dict(os.environ, {"HISTORY_DB": ":memory:", "STUDIO_DB": ":memory:"}):
+            import bot
+        self.bot = bot
+        self.enterContext(patch.object(bot, "COOLDOWN", 0))
+        self.enterContext(patch.object(bot, "last_request", {}))
+        self.enterContext(patch.object(bot, "semaphore", asyncio.Semaphore(3)))
+        self.enterContext(patch.object(bot, "recent_media", {}))
+        self.enterContext(patch.object(provider, "_stream_pause", {}))
+        self.enterContext(patch.object(bot, "retry_notice", AsyncMock()))
+        self.enterContext(patch.object(bot, "media_of", return_value=[]))
+
+    def tearDown(self):
+        self.assertNotIn(401, self.bot.busy)
+        self.assertFalse(any(key[1] == 401 for key in self.bot.JOBS))
+
+    async def test_fifo_and_error(self):
+        b = self.bot
+        order = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def agent(m, request, *args):
+            order.append(request)
+            if request == "first":
+                started.set()
+                await release.wait()
+                raise ApiError("ошибка первой задачи")
+
+        first, second, third = message(), message(), message()
+        with patch.object(b, "agent", agent):
+            tasks = [asyncio.create_task(b.handle(first, "first", None))]
+            await asyncio.wait_for(started.wait(), 1)
+            tasks.extend(
+                [
+                    asyncio.create_task(b.handle(second, "second", None)),
+                    asyncio.create_task(b.handle(third, "third", None)),
+                ]
+            )
+            await asyncio.sleep(0.03)
+            self.assertEqual(order, ["first"])
+            self.assertIn("перед тобой: 1", second.reply.await_args.args[0])
+            self.assertIn("перед тобой: 2", third.reply.await_args.args[0])
+            await b.handle(message(402), "independent", None)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        self.assertEqual(order, ["first", "independent", "second", "third"])
+        self.assertEqual(second.reply.await_count, 1)
+        second.reply.return_value.edit_text.assert_awaited()
+        second.reply.return_value.delete.assert_awaited_once()
+
+    async def test_stop_and_studio(self):
+        b = self.bot
+        started = asyncio.Event()
+
+        async def wait(*args):
+            started.set()
+            await asyncio.sleep(10)
+
+        with (
+            patch.object(b, "agent", wait),
+            patch.object(b, "current_project", return_value={"items": []}),
+            patch.object(b, "studio_render", AsyncMock()) as render,
+        ):
+            active = asyncio.create_task(b.handle(message(), "first", None))
+            await asyncio.wait_for(started.wait(), 1)
+            queued = asyncio.create_task(b.studio_command(message(text="/preview second"), None))
+            await asyncio.sleep(0.02)
+            check = message(text="/progress")
+            await b.studio_command(check, None)
+            self.assertIn("теме: 1", check.reply.await_args.args[0])
+            render.assert_not_called()
+            await b.studio_command(message(text="/stop"), None)
+            await asyncio.wait_for(asyncio.gather(active, queued), 1)
+            render.assert_awaited_once()
+            self.assertEqual(render.await_args.args[3], "second")
+
+    async def test_stop_queue_and_forget_scope(self):
+        b = self.bot
+        release = asyncio.Event()
+
+        async def work(job):
+            await release.wait()
+
+        queued = AsyncMock()
+        other = AsyncMock()
+        tasks = [
+            asyncio.create_task(b.run_queued(message(), 5, work)),
+            asyncio.create_task(b.run_queued(message(), 5, queued)),
+            asyncio.create_task(b.run_queued(message(chat=501), 5, other)),
+        ]
+        await asyncio.sleep(0.03)
+        await b.studio_command(message(text="/stop queue"), None)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        queued.assert_not_called()
+        other.assert_awaited_once()
+
+    async def test_no_dropped_burst_or_lost_budget(self):
+        b = self.bot
+        msg = message(text="/адхгпт проверь")
+        b.last_request[401] = asyncio.get_running_loop().time()
+        with patch.object(b, "COOLDOWN", 5):
+            handler = AsyncMock()
+            await b.cooldown(handler, msg, {})
+            handler.assert_awaited_once()
+        with patch.object(b, "semaphore", asyncio.Semaphore(0)):
+            work = AsyncMock()
+            task = asyncio.create_task(b.run_queued(msg, 0.05, work))
+            await asyncio.sleep(0.1)
+            self.assertFalse(task.done())
+            b.semaphore.release()
+            await asyncio.wait_for(task, 1)
+            work.assert_awaited_once()
+
+    async def test_limits(self):
+        q = RequestQueue(2, 3)
+        a = q.add(1, "a")
+        second = q.add(1, "a")
+        with self.assertRaises(ApiError):
+            q.add(1, "a")
+        q.add(2, "b")
+        with self.assertRaises(ApiError):
+            q.add(3, "c")
+        q.done(a)
+        self.assertTrue(second.ready.is_set())
+
+    def responses(self, *replies):
+        b = self.bot
+        self.enterContext(patch.object(b, "PROVIDERS", [("test", "test", "host")]))
+        self.enterContext(patch.object(b, "ART_MODEL", "artist"))
+        session = self.enterContext(patch.object(b.aiohttp, "ClientSession"))
+        post = session.return_value.__aenter__.return_value.post = MagicMock()
+
+        def ctx(reply):
+            async def chunks():
+                for part in reply:
+                    yield part
+
+            c = MagicMock()
+            r = c.__aenter__.return_value
+            r.status = 200
+            if isinstance(reply, list):
+                r.headers = {"Content-Type": "text/event-stream"}
+                r.content = NS(iter_any=chunks)
+            else:
+                r.headers = {}
+                r.json = AsyncMock(return_value=reply)
+            return c
+
+        post.side_effect = [ctx(r) for r in replies]
+        return post
+
+    async def test_broken_stream_once_then_no_stream(self):
+        good = {"choices": [{"message": {"content": "complete"}}]}
+        post = self.responses(
+            [
+                b'data: {"choices":[{"delta":{"content":"partial"}}]}\n',
+                b'data: {"error":{"code":"upstream_error"}}\n',
+            ],
+            good,
+            good,
+        )
+        b = self.bot
+        self.assertEqual(await b.art_once("svg", "first"), "complete")
+        self.assertEqual(await b.art_once("svg", "second"), "complete")
+        payloads = [c.kwargs["json"] for c in post.call_args_list]
+        self.assertEqual([bool(p.get("stream")) for p in payloads], [True, False, False])
+        self.assertNotIn("partial", str(payloads[1]))
+        self.assertEqual(payloads[0]["reasoning_effort"], payloads[1]["reasoning_effort"])
+
+    async def test_persistent_failure_bounded(self):
+        post = self.responses([b'data: {"choices":['], {"error": {"code": "upstream_error"}})
+        with self.assertRaisesRegex(ApiError, "двух попыток"):
+            await self.bot.art_once("svg", "first")
+        self.assertEqual(post.call_count, 2)
+
+    async def test_non_retryable(self):
+        for code in ("invalid_api_key", "insufficient_quota", "content_filter", "rate_limit_exceeded"):
+            post = self.responses({"error": {"code": code}})
+            with self.assertRaises(ApiError):
+                await self.bot.art_once("svg", "first")
+            self.assertEqual(post.call_count, 1)
+
+    async def test_recover_text_and_tools(self):
+        post = self.responses(
+            [b'data: {"error":"connection closed"}\n'],
+            {
+                "choices": [
+                    {"message": {"tool_calls": [{"function": {"name": "make_edit", "arguments": "{}"}}]}}
+                ]
+            },
+        )
+        reply = await self.bot.complete([], tools=self.bot.TOOLS)
+        self.assertEqual(self.bot.tool_calls(reply), [("make_edit", {})])
+        self.assertEqual(post.call_count, 2)
+
+    async def test_keep_valid_scene_on_optional_review_failure(self):
+        post = self.responses([b'data: {"error":{"code":"upstream_error"}}\n'])
+        with self.assertRaises(ApiError):
+            await self.bot.art_once("svg", "first", previous="<svg/>", feedback="review", optional=True)
+        self.assertEqual(post.call_count, 1)
+        self.bot.retry_notice.assert_not_awaited()
+
+    async def test_photo_queued_with_its_original_input(self):
+        b = self.bot
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def wait(job):
+            started.set()
+            await release.wait()
+
+        src = ("photo", object())
+        with (
+            patch.object(b, "photo_edit_source", return_value=src) as pick,
+            patch.object(b, "edit_tooken_photo", AsyncMock()) as edit,
+        ):
+            active = asyncio.create_task(b.run_queued(message(), 5, wait))
+            await started.wait()
+            pending = asyncio.create_task(b.handle(message(), "edit me", None, force_photo=True))
+            await asyncio.sleep(0.02)
+            pick.return_value = ("photo", object())
+            edit.assert_not_called()
+            release.set()
+            await asyncio.wait_for(asyncio.gather(active, pending), 1)
+            self.assertEqual(edit.await_args.args[4], src)

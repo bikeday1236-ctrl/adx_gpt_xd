@@ -52,6 +52,10 @@ class MediaReply(unittest.IsolatedAsyncioTestCase):
             response.status = 200
             response.json = AsyncMock(return_value={"data": [{"b64_json": base64.b64encode(result).decode()}]})
             await bot.handle(message, request, client)
+            agent.assert_awaited_once()
+            agent.reset_mock()
+            post.assert_not_called()
+            await bot.photo(message.model_copy(update={"text": "/фото " + request}), client)
             agent.assert_not_called()
             send.assert_awaited_once()
             self.assertEqual(send.await_args.args[0].data, result)
@@ -65,7 +69,7 @@ class MediaReply(unittest.IsolatedAsyncioTestCase):
 
             planner.side_effect = None
             planner.return_value = '{"mode":"new","prompt":"Новый герой Дизель, выразительные глаза"}'
-            await bot.handle(message, "нарисуй в таком стиле фури дизель", client)
+            await bot.handle(message, "нарисуй в таком стиле фури дизель", client, force_photo=True)
             agent.assert_not_called()
             self.assertEqual(post.call_args.args[0], "https://tooken.club/v1/images/edits")
             form = post.call_args.kwargs["data"]()
@@ -74,14 +78,44 @@ class MediaReply(unittest.IsolatedAsyncioTestCase):
             self.assertIn("только стилистику", prompt)
             self.assertEqual(client.download.call_count, 2)
             self.assertEqual(client.download.call_args.args[0], "original")
-            await bot.handle(message, "нарисуй дизеля без референса", client)
+            await bot.handle(message, "нарисуй дизеля без референса", client, force_photo=True)
             self.assertEqual(post.call_args.args[0], "https://tooken.club/v1/images/generations")
             self.assertEqual(client.download.call_count, 2)
             self.assertIn("Дизель", post.call_args.kwargs["json"]["prompt"])
-            await bot.handle(msg(text="нарисуй дизеля"), "нарисуй дизеля", client)
+            await bot.handle(msg(text="нарисуй дизеля"), "нарисуй дизеля", client, force_photo=True)
             self.assertIn("Дизель", post.call_args.kwargs["json"]["prompt"])
             self.assertEqual(planner.await_count, 4)
             self.assertEqual(send.await_count, 4)
+
+    async def test_command_only(self):
+        with patch.dict(os.environ, {"HISTORY_DB": ":memory:", "STUDIO_DB": ":memory:"}):
+            import bot
+        m = SimpleNamespace(
+            chat=SimpleNamespace(id=909),
+            from_user=SimpleNamespace(id=909),
+            reply_photo=AsyncMock(),
+            reply=AsyncMock(),
+            text="/фото   ",
+        )
+        with (
+            patch.object(bot, "TOOKEN_IMAGE_MODEL", "gpt-image-2.5-sunburst"),
+            patch.object(bot, "draw", AsyncMock(return_value=b"png")) as draw,
+            patch.object(bot, "svg_draw", AsyncMock(return_value=(b"png", "<svg/>"))) as svg,
+            patch.object(bot, "quick_render", AsyncMock(side_effect=ApiError("svg"))) as render,
+            patch.object(bot, "handle", AsyncMock()) as handle,
+        ):
+            await bot.photo(m, None)
+            handle.assert_not_awaited()
+            self.assertIsNone(bot.PHOTO_CMD.match("/photo test"))
+            job = SimpleNamespace(status="")
+            with self.assertRaisesRegex(ApiError, "svg"):
+                await bot.quick_send(m, "нарисуй кота", "png", ".", job)
+            render.assert_awaited_once()
+            await bot.run_tool("draw_image", {"method": "photo"}, "нарисуй кота", m, [], ".")
+            svg.assert_awaited_once()
+            draw.assert_not_awaited()
+            await bot.quick_send(m, "кот", "png", ".", job, force_photo=True)
+            draw.assert_awaited_once()
 
     async def test_recent_reference(self):
         import time
@@ -103,9 +137,9 @@ class MediaReply(unittest.IsolatedAsyncioTestCase):
             patch.object(bot, "recent_media", {bot.user_key(msg): [(time.time(), photo)]}),
         ):
             self.assertIsNone(bot.photo_edit_source(msg, "нарисуй кота", False))
-            self.assertEqual(bot.photo_edit_source(msg, "нарисуй в таком стиле кота", False)[1].file_id, "mine")
+            self.assertEqual(bot.photo_edit_source(msg, "нарисуй в таком стиле кота", True)[1].file_id, "mine")
             bot.recent_media[bot.user_key(msg)] = [(time.time() - 901, photo)]
-            self.assertIsNone(bot.photo_edit_source(msg, "нарисуй в таком стиле кота", False))
+            self.assertIsNone(bot.photo_edit_source(msg, "нарисуй в таком стиле кота", True))
 
     def test_mp4_metadata(self):
         with tempfile.TemporaryDirectory() as folder:

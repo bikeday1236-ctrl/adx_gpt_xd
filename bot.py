@@ -28,7 +28,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
-from editor import quick
+from editor import drive, quick
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
 from editor.jobs import Job
@@ -63,7 +63,7 @@ MODEL = os.getenv("MODEL") or "qwen4-35b-a3b-abliterated"
 DEEP_MODEL = os.getenv("DEEP_MODEL") or MODEL
 VISION_MODEL = os.getenv("VISION_MODEL")  # модель для картинок, если основная их не видит
 ART_MODEL = os.getenv("ART_MODEL")  # модель для рисования кодом (по умолчанию DEEP_MODEL)
-ART_MAX_TOKENS = int(os.getenv("ART_MAX_TOKENS") or 4096)
+ART_MAX_TOKENS = int(os.getenv("ART_MAX_TOKENS") or 6144)
 ART_EFFORT = os.getenv("ART_EFFORT") or "low"  # low экономит лимит
 ART_ROUNDS = int(os.getenv("ART_ROUNDS") or 0)  # сколько раз посмотреть и поправить, 0 = не смотреть
 TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
@@ -754,7 +754,7 @@ async def complete(messages: list, deep: bool = False, tools: list | None = None
     has_media = any(isinstance(m["content"], list) for m in messages)
     timeout = aiohttp.ClientTimeout(total=DEEP_TIMEOUT if deep else TIMEOUT)
     if art:  # в потоке важна не общая длина, а пауза между кусками
-        timeout = aiohttp.ClientTimeout(total=55, sock_read=30)
+        timeout = aiohttp.ClientTimeout(total=160, sock_read=75)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for number, (key, url, model) in enumerate(PROVIDERS, 1):
@@ -2717,8 +2717,9 @@ async def studio_render(message, bot, project, request, command, job):
         )
         result = None
         if kind:
-            async with asyncio.timeout(QUICK_SECONDS):
-                plan, result = await quick_render(job, request, kind, folder, opts["preview"])
+            plan, result = await quick_render(
+                job, request, kind, folder, opts["preview"], project["mode"] == "FAST"
+            )
             plan = normalize(plan, meta)
         else:
             async with asyncio.timeout(120 if project["mode"] in ("NORMAL", "FAST") else 240):
@@ -2881,8 +2882,9 @@ async def studio_command(message: Message, bot: Bot):
     status = None
     job = JOBS[key] = Job()
     try:
-        status = await message.reply("Обрабатываю проект…", reply_markup=controls(uid, running=True))
-        async with semaphore:
+        async with asyncio.timeout_at(job.started + QUICK_SECONDS):
+            status = await message.reply("Обрабатываю проект…", reply_markup=controls(uid, running=True))
+        async with asyncio.timeout_at(job.started + QUICK_SECONDS), semaphore:
             if command == "cutout":
                 items = (
                     media_of(message)
@@ -2923,7 +2925,7 @@ async def studio_command(message: Message, bot: Bot):
     except (ApiError, ValueError) as e:
         await message.reply("Не удалось собрать проект. " + str(e)[:450])
     except TimeoutError:
-        await message.reply("Истекло время работы режиссёра. Прошлая версия сохранена.")
+        await message.reply("Истекло время на этапе «" + job.status + "». Прошлая версия сохранена.")
     except Exception:
         log.exception("Ошибка студии")
         await message.reply("Проверь параметры проекта. Предыдущая версия сохранена.")
@@ -3045,41 +3047,84 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     ][-6:]
 
 
-QUICK_SECONDS = 75
+QUICK_SECONDS = 450
 
 
-async def quick_render(job, request, kind, folder, preview=False):
+async def quick_render(job, request, kind, folder, preview=False, fast=False):
     fmt, system = quick.prompt(request, kind)
-    started = asyncio.get_running_loop().time()
-    for attempt in range(2):
-        job.status = "Рисую слои" if not attempt else "Исправляю разметку"
-        remaining = 52 - (asyncio.get_running_loop().time() - started)
-        if remaining < 5:
+    seconds = quick.duration(request) if kind != "png" else 1
+    preset = drive.match(request, seconds, kind, fmt)
+    # Time spent in the queue and on optional photo generation is already on the clock.
+    loop = asyncio.get_running_loop()
+    deadline = job.started + QUICK_SECONDS
+    reserve = 25 if kind == "png" else min(280, 45 + seconds * (5 if preview or fast else 17))
+    best = None
+    previous, feedback, images = None, "", None
+    last_error = ""
+    for attempt in range(1 if preset else 3):
+        remaining = deadline - loop.time() - reserve
+        if remaining < 5 and not preset:
             break
         try:
-            async with asyncio.timeout(remaining):
-                answer = await art_once(system, request[:3000])
+            async with asyncio.timeout(max(5, remaining)):
+                if preset:
+                    plan = preset
+                else:
+                    job.status = "Рисую сцену" if not attempt else "Уточняю детали и движение"
+                    answer = await art_once(system, request[:3000], previous, feedback, images)
+                    if best and answer.strip().upper() == "OK":
+                        break
+                    previous, images = answer[:60000], None
+                    plan = quick.unpack(answer, request, kind, fmt)
+                if fast:
+                    plan["mode"] = "FAST"
+                    plan["fps"] = 18
+                job.status = "Проверяю кадры"
+                times = [seconds * f for f in (0, 0.18, 0.39, 0.63, 0.84, 0.98)] if kind != "png" else [0]
+                proof = await job.run("render", [], folder, plan=plan, meta=[], options={"times": times})
+                warnings = proof["warnings"]
+                if any("пустой кадр" in w or (kind != "png" and "чёрный кадр" in w) for w in warnings):
+                    raise ValueError("В кадре пусто. Проверь порядок слоёв и видимость.")
+                if kind != "png" and proof.get("still_frames"):
+                    raise ValueError("Кадры одинаковые. Сделай действие видимым и проверь перекрытия.")
+                concerns = [w for w in warnings if "вне кадра" in w or "неподвижность" in w]
+                if kind != "png" and not preset and sum("expr" in o or "keys" in o for o in plan["layers"]) < 2:
+                    concerns.append("Двигается один слой. Анимируй отдельные части героя и окружение.")
+                if best is None or len(concerns) <= best[0]:
+                    best = (len(concerns), plan)
+                if preset or attempt or not (VISION_MODEL or concerns):
+                    break
+                feedback = " ".join(concerns)
+                if VISION_MODEL:
+                    with open(proof["path"], "rb") as f:
+                        images = [await asyncio.to_thread(review_png, f.read())]
+                    feedback += " Посмотри на рендер. Проверь соответствие заданию, композицию, анатомию, крепление движущихся частей и обрезку. Если всё хорошо, ответь OK."
+                feedback += " Если нужна правка, верни целиком исправленный SVG, сохрани удачные детали."
         except TimeoutError:
-            raise ApiError("Модель не успела нарисовать за 52 с. Запрос остановлен.")
-        try:
-            plan = quick.unpack(answer, request, kind, fmt)
-        except (ValueError, ET.ParseError, OverflowError) as exc:
-            log.warning("Ошибка разметки, попытка %s: %s", attempt + 1, type(exc).__name__)
-            system += " Верни компактный полный SVG, проверь кавычки и закрой теги. До 900 токенов."
-            continue
-        try:
-            result = await job.run("render", [], folder, plan=plan, meta=[], options={"preview": preview})
-            if any("пустой кадр" in warning for warning in result["warnings"]):
-                raise ValueError("Пустой кадр")
-            return plan, result
-        except (ValueError, ApiError) as exc:
-            if isinstance(exc, ApiError) and any(
-                k in str(exc) for k in ("время обработки", "Обработчик остановлен", "кодирования", "FFmpeg")
+            break
+        except (ValueError, ET.ParseError, OverflowError, ApiError) as exc:
+            if isinstance(exc, ApiError) and (
+                not previous
+                or any(
+                    k in str(exc)
+                    for k in ("время обработки", "Обработчик остановлен", "кодирования", "FFmpeg", "Фильтр")
+                )
             ):
-                raise
-            log.warning("Быстрая сцена, попытка %s: %s", attempt + 1, type(exc).__name__)
-            system += " Верни компактный полный SVG, проверь кавычки и закрой теги. До 900 токенов."
-    raise ApiError("Модель вернула повреждённый рисунок. Рендер остановлен, предыдущая версия сохранена.")
+                if best is None:
+                    raise
+                break
+            last_error = str(exc)[:180]
+            log.warning("Проверка сцены, попытка %s: %s", attempt + 1, type(exc).__name__)
+            if best is not None:
+                break
+            feedback = f"Исправь ошибку рендера «{last_error}». Верни полный SVG до 3100 токенов. Закрой теги."
+    if best is None:
+        if last_error:
+            raise ApiError("Сцена не прошла проверку. " + last_error)
+        raise ApiError("Лимит подготовки сцены истёк. " + job.status + ".")
+    plan = best[1]
+    result = await job.run("render", [], folder, plan=plan, meta=[], options={"preview": preview})
+    return plan, result
 
 
 async def quick_send(message, request, kind, folder, job):
@@ -3091,7 +3136,7 @@ async def quick_send(message, request, kind, folder, job):
     ):
         job.status = "Генерирую изображение"
         try:
-            async with asyncio.timeout(18):
+            async with asyncio.timeout(60):
                 picture = await draw(request)
         except (TimeoutError, ApiError) as e:
             if "Фильтр" in str(e):
@@ -3109,14 +3154,13 @@ async def quick_send(message, request, kind, folder, job):
         else:
             await message.reply_photo(data)
     else:
-        caption = "Модель нарисовала один план, добавлено движение камеры." if "camera" in plan else None
         data = BufferedInputFile.from_file(
             result["path"], filename="clip." + ("gif" if kind == "gif" else "mp4")
         )
         if kind == "gif":
-            await message.reply_animation(data, caption=caption)
+            await message.reply_animation(data)
         else:
-            await message.reply_video(data, caption=caption, supports_streaming=True)
+            await message.reply_video(data, supports_streaming=True)
 
 
 async def handle(message: Message, request: str, bot: Bot, deep: bool = False, force_photo=False) -> None:
@@ -3136,7 +3180,9 @@ async def handle(message: Message, request: str, bot: Bot, deep: bool = False, f
     job = JOBS[key] = Job()
     status = None
     try:
-        async with asyncio.timeout(QUICK_SECONDS if kind else 150 if not deep else 300):
+        async with asyncio.timeout(
+            QUICK_SECONDS if kind or WANTS.search(request) else 150 if not deep else 300
+        ):
             status = await message.reply(
                 "Рисую…" if kind == "png" else "Собираю ролик…" if kind else "Обрабатываю…",
                 reply_markup=controls(user_id, running=True),

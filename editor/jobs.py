@@ -12,6 +12,7 @@ from .legacy import ApiError, media_lock
 
 class Job:
     def __init__(self):
+        self.started = asyncio.get_running_loop().time()
         self.task = asyncio.current_task()
         self.status = "В очереди"
         self.cancelled = False

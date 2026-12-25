@@ -129,6 +129,22 @@ def track(o, files, meta, rate):
     if "tone" in o:
         hz = np.clip(float(o["tone"]), 20, 10000)
         v = np.sin(2 * np.pi * (hz * times + 0.5 * float(o.get("sweep", 0)) * times**2)).astype("f") * 0.38
+        if o.get("instrument") == "motor":
+            # Harmonics of the engine firing rate with a soft pitch dip on each gear change.
+            phase = 2 * np.pi * hz * times - 7 * np.sin(4 * times) + 0.1 * np.sin(39 * times)
+            v = (
+                0.21 * np.sin(phase)
+                + 0.11 * np.sin(2 * phase)
+                + 0.06 * np.sin(3 * phase)
+                + 0.04 * np.cos(4.5 * phase)
+            ) * (0.84 + 0.16 * np.sin(4 * times))
+            # Interpolate deterministic noise at two sample rates for tyre and wind sounds.
+            rng = np.random.default_rng(7)
+            for rate_hz, level in [(460, 0.072), (4200, 0.023)]:
+                pos = (times - start) * rate_hz
+                knots = np.arange(int(pos[-1]) + 2) if n else np.arange(1)
+                v += level * np.interp(pos, knots, rng.normal(size=len(knots)))
+            v = v.astype("f")
         v *= np.exp(-float(np.clip(o.get("decay", 0), 0, 100)) * times)
         data = np.repeat(v[:, None], 2, axis=1)
     else:

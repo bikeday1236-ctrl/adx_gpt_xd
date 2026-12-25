@@ -1,4 +1,4 @@
-"""Однопроходная генерация иллюстраций и коротких сцен без JSON от модели."""
+"""Разбор запросов и иерархическая анимация векторных сцен."""
 
 import math
 import re
@@ -51,10 +51,19 @@ def prompt(request, kind):
         else "horizontal"
     )
     size = {"horizontal": "800 450", "vertical": "450 800", "square": "640 640"}[fmt]
-    brief = f"""Нарисуй оригинальную детальную векторную иллюстрацию. Ответ только готовый <svg viewBox="0 0 {size}">...</svg>. До 1700 токенов. Яркий выразительный силуэт, аккуратная композиция, детали персонажа и окружения. Без внешних ссылок, image, use, CSS, filter, animate и скриптов."""
+    brief = f"""Ты художник-аниматор. Выдай только законченный <svg viewBox="0 0 {size}">...</svg> до 4600 токенов.
+Сохрани именно заданных героев, место, стиль, действие и ракурс. Перед рисованием продумай композицию и контакт рук, предметов и земли. Крупные читаемые силуэты, выразительные лица, детальные кривые, согласованный контур, свет, полутени, блики, глубина и гармоничная палитра. Не своди персонажей к кружкам и палкам. Не добавляй надписи без запроса. Градиенты внутри defs. Нельзя image, use, CSS, filter, animate, скрипты и внешние ссылки."""
     if kind != "png":
-        brief += """ Это слои анимации. Вначале неподвижный фон. Движущиеся части помести в отдельные прямые дочерние группы <g data-dx="180" data-dy="0">...</g>. dx и dy задают сдвиг в единицах viewBox от начальной нарисованной позы к последней. Обязательно задай движение главного объекта! До 6 движущихся групп. Оставь место для движения. Колёсам задай общий сдвиг с машиной и data-turn="720" data-cx="200" data-cy="300" вокруг их центра."""
+        brief += """
+Это анимация. Сначала нарисуй фон на весь кадр, затем минимум два согласованных движения героя и деталей. Движущиеся элементы размечай на g. Единицы viewBox, время в секундах.
+data-dx и data-dy задают полный сдвиг за ролик, data-turn поворот в градусах. data-bob задаёт амплитуду вертикального движения, data-swing амплитуду качания в градусах, data-period период. Для любого поворота укажи data-cx и data-cy в координатах сцены, не используй transform на подвижной группе и её предках.
+Дочерние группы автоматически следуют за родителем. Объедини части тела, транспорт и пассажира общим родителем. Внутри него отдельно анимируй голову, конечности, вращение колёс и другие важные части. НЕ дублируй сдвиг родителя. Все части одного колеса должны быть внутри одной вращающейся группы, первая фигура в ней — окружность шины. Передние детали перекрывают задние. До 6 движущихся групп и 12 слоёв вместе с фоном. Не выводи героя из кадра без просьбы. Не заменяй действие движением камеры."""
     return fmt, brief
+
+
+def duration(request):
+    length = LENGTH.search(request)
+    return float(length[1].replace(",", ".")) if length else 4
 
 
 def unpack(answer, request, kind, fmt):
@@ -67,8 +76,7 @@ def unpack(answer, request, kind, fmt):
         raise ValueError("Пустой рисунок")
     if kind == "png":
         return dict(output=kind, mode="NORMAL", format=fmt, duration=1, layers=[dict(svg=raw)])
-    length = LENGTH.search(request)
-    duration = float(length[1].replace(",", ".")) if length else 4
+    seconds = duration(request)
     x, y, w, h = map(
         float,
         root.get(
@@ -85,43 +93,89 @@ def unpack(answer, request, kind, fmt):
 
     defs = [v for v in root if tag(v) == "defs"]
     layers = []
-    still = []
+    motion = ("dx", "dy", "turn", "bob", "swing")
+    moving = {n for n in root.iter() if any(n.get("data-" + k) for k in motion)}
+    if not moving:
+        raise ValueError("Нет движения. Добавь data-dx, data-dy или data-swing для действия героя.")
 
-    def add(nodes, **fields):
-        doc = ET.Element(root.tag, root.attrib)
-        doc.extend(defs + nodes)
-        layers.append(dict(svg=ET.tostring(doc, encoding="unicode"), **fields))
+    def push(**fields):
+        if len(layers) >= 12:
+            raise ValueError("Больше 12 слоёв. Объедини неподвижные детали.")
+        ident = f"part{len(layers)}"
+        layers.append(dict(id=ident, **fields))
+        return ident
 
-    for node in root:
-        if tag(node) in ("defs", "title", "desc"):
-            continue
-
-        def num(k, default=0, node=node):
+    def pose(node):
+        def num(k, default=0):
             value = float(node.get("data-" + k, default))
-            return value if math.isfinite(value) else default
+            if not math.isfinite(value) or abs(value) > 100000:
+                raise ValueError("Проверь числовые атрибуты движения")
+            return value
 
-        dx, dy, turn = num("dx") / w, num("dy") / h, num("turn")
-        if not (dx or dy or turn) or len(layers) >= 10:
-            still.append(node)
-            continue
-        if still:
-            add(still)
-            still = []
-        ax = (num("cx", x + w / 2) - x) / w
-        ay = (num("cy", y + h / 2) - y) / h
-        add(
-            [node],
-            ax=ax,
-            ay=ay,
-            x=ax,
-            y=ay,
-            keys=[dict(t=duration, x=ax + dx, y=ay + dy, rotate=turn, ease="linear")],
-        )
-    if still:
-        add(still)
-    if not layers:
-        raise ValueError("Нет видимых элементов")
-    plan = dict(output=kind, format=fmt, mode="FAST", fps=15, duration=duration, layers=layers)
-    if not any("keys" in l for l in layers):
-        plan["camera"] = dict(keys=[dict(t=duration, scale=1.13, x=0.47)])
-    return plan
+        dx, dy, turn, bob, swing = (num(k) for k in motion)
+        ax, ay = num("cx", x + w / 2), num("cy", y + h / 2)
+        if turn or swing:
+            # Concentric spinning parts must rotate around their own hub.
+            first = node[0] if tag(node) == "g" and len(node) else node
+            if turn and tag(first) == "circle" and "transform" not in first.attrib:
+                ax, ay = float(first.get("cx", 0)), float(first.get("cy", 0))
+            elif not all("data-" + k in node.attrib for k in ("cx", "cy")):
+                raise ValueError("Укажи data-cx и data-cy центра вращения")
+            if not all(math.isfinite(n) for n in (ax, ay)):
+                raise ValueError("Проверь центр вращения")
+        ax, ay = (ax - x) / w, (ay - y) / h
+        if not any((dx, dy, turn, bob, swing)):
+            raise ValueError("У группы нет движения")
+        fields = dict(ax=ax, ay=ay, x=ax, y=ay)
+        if dx or dy or turn:
+            fields["keys"] = [dict(t=seconds, x=ax + dx / w, y=ay + dy / h, rotate=turn, ease="linear")]
+        if bob or swing:
+            wave = f"sin(2*pi*t/{max(0.12, num('period', 1))})"
+            fields["expr"] = {}
+            if bob:
+                fields["expr"]["y"] = f"{ay}+{dy / h}*p+{bob / h}*{wave}"
+            if swing:
+                fields["expr"]["rotate"] = f"{turn}*p+{swing}*{wave}"
+        return fields
+
+    def split(container, wrappers, parent=None):
+        pending = []
+
+        def emit(nodes, **fields):
+            doc = ET.Element(root.tag, root.attrib)
+            doc.extend(defs)
+            target = doc
+            for wrapper in wrappers:
+                target = ET.SubElement(target, wrapper.tag, wrapper.attrib)
+            target.extend(nodes)
+            push(svg=ET.tostring(doc, encoding="unicode"), **fields, **({"parent": parent} if parent else {}))
+
+        for node in container:
+            if tag(node) in ("defs", "title", "desc"):
+                continue
+            nested = any(sub in moving for sub in node.iter() if sub is not node)
+            if node not in moving and not nested:
+                pending.append(node)
+                continue
+            if pending:
+                emit(pending)
+                pending = []
+            if any("transform" in g.attrib for g in (*wrappers, node)):
+                raise ValueError("Убери transform у подвижной группы и её предков")
+            fields = pose(node) if node in moving else {}
+            if not nested:
+                emit([node], **fields)
+                continue
+            if tag(node) != "g" or len(wrappers) >= 5:
+                raise ValueError("Упрости вложенность групп движения")
+            link = parent
+            if fields:
+                link = push(group=True, **fields, **({"parent": parent} if parent else {}))
+            split(node, wrappers + [node], link)
+        if pending:
+            emit(pending)
+
+    split(root, [])
+    if not any("keys" in layer or "expr" in layer for layer in layers):
+        raise ValueError("Не вижу движения объектов")
+    return dict(output=kind, format=fmt, mode="NORMAL", fps=30, duration=seconds, layers=layers)

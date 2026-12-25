@@ -358,6 +358,11 @@ def render(plan, files, folder, preview=False, start=0, end=None, times=None, pr
         require(0 < os.stat(target).st_size <= 49_000_000, "Слишком большой файл")
         return dict(
             path=target,
+            still_frames=bool(
+                times
+                and len(times) > 1
+                and all(cv.absdiff(frames[0][1], frame).mean() < 0.10 for _, frame in frames[1:])
+            ),
             cache_hits=cache.hits if cache else 0,
             warnings=sorted(issues),
             audio=eng.analysis,

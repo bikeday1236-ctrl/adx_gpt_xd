@@ -164,7 +164,10 @@ class QueueRecovery(unittest.IsolatedAsyncioTestCase):
             c = MagicMock()
             r = c.__aenter__.return_value
             r.status = 200
-            if isinstance(reply, list):
+            if isinstance(reply, tuple):
+                r.status, body = reply
+                r.text = AsyncMock(return_value=body)
+            elif isinstance(reply, list):
                 r.headers = {"Content-Type": "text/event-stream"}
                 r.content = NS(iter_any=chunks)
             else:
@@ -198,6 +201,37 @@ class QueueRecovery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ApiError, "двух попыток"):
             await self.bot.art_once("svg", "first")
         self.assertEqual(post.call_count, 2)
+
+    async def test_capacity_not_payment(self):
+        post = self.responses(
+            [b'data: {"error":{"message":"insufficient resources","request_id":402}}'],
+            {"choices": [{"message": {"content": "scene"}}]},
+        )
+        self.assertEqual(await self.bot.art_once("world3d", "3D"), "scene")
+        self.assertEqual(post.call_count, 2)
+
+    async def test_reduced_output_preserves_references(self):
+        post = self.responses(
+            (402, "Requested 16384 tokens but can only afford 8,192"),
+            {"choices": [{"message": {"content": "svg"}}]},
+        )
+        self.assertEqual(await self.bot.art_once("svg", "2D", images=["ref1", "ref2"]), "svg")
+        a, b = [c.kwargs["json"] for c in post.call_args_list]
+        self.assertEqual(b, {**a, "max_tokens": 8192})
+        self.assertEqual(len(b["messages"][1]["content"]), 3)
+
+    async def test_provider_causes(self):
+        for status, detail, expected in [
+            (429, "rate limit: quota per minute", "частоты"),
+            (402, "payment required", "средств"),
+            (400, "image input is not supported", "VISION_MODEL"),
+            (400, "context_length_exceeded", "контекст"),
+        ]:
+            post = self.responses((status, detail + " private"))
+            with self.assertRaisesRegex(ApiError, expected) as err:
+                await self.bot.art_once("svg", "test")
+            self.assertNotIn("private", str(err.exception))
+            self.assertEqual(post.call_count, 1)
 
     async def test_non_retryable(self):
         for code in ("invalid_api_key", "insufficient_quota", "content_filter", "rate_limit_exceeded"):

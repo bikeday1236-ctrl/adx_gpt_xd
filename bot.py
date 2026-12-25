@@ -1237,7 +1237,10 @@ async def complete_once(
                         extra = {"tools": tools, "tool_choice": "auto"}
                         tries = [{**full, **extra}, {**plain, **extra}, plain]
                 skip = set()
-                for payload in tries:  # не все серверы принимают все параметры
+                pending = list(tries)
+                reduced = False
+                while pending:
+                    payload = pending.pop(0)
                     if skip.intersection(payload):
                         continue
                     async with session.post(
@@ -1248,9 +1251,12 @@ async def complete_once(
                             try:
                                 reply = await read_reply(resp)
                             except ApiError as exc:
+                                log.warning(
+                                    "Model %s HTTP 200 stream=%s: %s", model, bool(payload.get("stream")), exc
+                                )
                                 if payload.get("stream") and exc.status in provider.TRANSIENT:
                                     provider.pause_stream(url, model)
-                                raise
+                                raise ApiError(f"{model} · {exc}", exc.status) from exc
                             except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError) as exc:
                                 if payload.get("stream"):
                                     provider.pause_stream(url, model)
@@ -1263,9 +1269,21 @@ async def complete_once(
                                 )
                         else:
                             detail = (await resp.text())[:600].lower()
-                            log.warning("Ключ %s: HTTP %s", number, status)
+                            cause = provider.failure(detail, status)
+                            log.warning("Model %s HTTP %s: %s", model, status, cause)
+                            cause = type(cause)(f"{model} · HTTP {status} · {cause}", cause.status)
+                            if art and status in (400, 402, 422) and not reduced:
+                                cap = provider.output_limit(detail, payload.get("max_tokens"))
+                                if cap and cause.status not in (401, 403, 429):
+                                    reduced = True
+                                    pending = [{**payload, "max_tokens": cap}]
+                                    await retry_notice(f"API ограничил ответ · повторяю с {cap} токенами")
+                                    continue
+                            if status in (400, 422) and (
+                                cause.status in (401, 402, 403, 429) or isinstance(cause, provider.InputError)
+                            ):
+                                raise cause
                             if status in provider.TRANSIENT:
-                                cause = provider.failure(detail)
                                 if cause.status not in provider.TRANSIENT:
                                     raise cause
                                 if payload.get("stream"):
@@ -1286,7 +1304,7 @@ async def complete_once(
                 if status in (401, 403, 429) and number < len(PROVIDERS):
                     continue
                 if status in (401, 402, 403, 429):
-                    raise provider.failure(status)
+                    raise cause
                 if status != 200:
                     raise ApiError(f"Сервер модели вернул ошибку (HTTP {status}).", status)
                 return reply

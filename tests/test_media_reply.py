@@ -43,6 +43,7 @@ class MediaReply(unittest.IsolatedAsyncioTestCase):
             patch.object(Message, "reply", AsyncMock(return_value=AsyncMock())),
             patch.object(Message, "reply_photo", AsyncMock()) as send,
             patch.object(bot, "agent", AsyncMock()) as agent,
+            patch.object(bot, "ask", AsyncMock(side_effect=ApiError("Пустой ответ"))) as planner,
         ):
             for other in ("сделай видео", "зделай едит с этого", "что здесь", "сделай задание"):
                 self.assertIsNone(bot.photo_edit_source(message, other, False))
@@ -61,6 +62,50 @@ class MediaReply(unittest.IsolatedAsyncioTestCase):
                 ["model", "prompt", "image"],
             )
             self.assertIn(request, form._parts[1][0]._value.decode())
+
+            planner.side_effect = None
+            planner.return_value = '{"mode":"new","prompt":"Новый герой Дизель, выразительные глаза"}'
+            await bot.handle(message, "нарисуй в таком стиле фури дизель", client)
+            agent.assert_not_called()
+            self.assertEqual(post.call_args.args[0], "https://tooken.club/v1/images/edits")
+            form = post.call_args.kwargs["data"]()
+            prompt = form._parts[1][0]._value.decode()
+            self.assertIn("Дизель", prompt)
+            self.assertIn("только стилистику", prompt)
+            self.assertEqual(client.download.call_count, 2)
+            self.assertEqual(client.download.call_args.args[0], "original")
+            await bot.handle(message, "нарисуй дизеля без референса", client)
+            self.assertEqual(post.call_args.args[0], "https://tooken.club/v1/images/generations")
+            self.assertEqual(client.download.call_count, 2)
+            self.assertIn("Дизель", post.call_args.kwargs["json"]["prompt"])
+            await bot.handle(msg(text="нарисуй дизеля"), "нарисуй дизеля", client)
+            self.assertIn("Дизель", post.call_args.kwargs["json"]["prompt"])
+            self.assertEqual(planner.await_count, 4)
+            self.assertEqual(send.await_count, 4)
+
+    async def test_recent_reference(self):
+        import time
+
+        import bot
+
+        photo = Message.model_validate(
+            dict(
+                message_id=55,
+                date=1711200100,
+                chat=dict(id=-8, type="group"),
+                from_user=dict(id=42, is_bot=False, first_name="Test"),
+                photo=[dict(file_id="mine", file_unique_id="xyz", width=50, height=50)],
+            )
+        )
+        msg = photo.model_copy(update={"photo": None, "message_id": 56})
+        with (
+            patch.object(bot, "TOOKEN_IMAGE_MODEL", "gpt-image-2.5-sunburst"),
+            patch.object(bot, "recent_media", {bot.user_key(msg): [(time.time(), photo)]}),
+        ):
+            self.assertIsNone(bot.photo_edit_source(msg, "нарисуй кота", False))
+            self.assertEqual(bot.photo_edit_source(msg, "нарисуй в таком стиле кота", False)[1].file_id, "mine")
+            bot.recent_media[bot.user_key(msg)] = [(time.time() - 901, photo)]
+            self.assertIsNone(bot.photo_edit_source(msg, "нарисуй в таком стиле кота", False))
 
     def test_mp4_metadata(self):
         with tempfile.TemporaryDirectory() as folder:

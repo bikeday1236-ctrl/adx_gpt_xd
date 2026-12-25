@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -27,6 +28,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
+from editor import quick
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
 from editor.jobs import Job
@@ -51,7 +53,7 @@ from editor.legacy import (
     video_length,
     vision_libs,
 )
-from editor.project import LIMIT, MODES
+from editor.project import LIMIT, MODES, normalize
 from editor.store import Store, commit, step
 from editor.telegram import HELP as STUDIO_HELP
 from editor.telegram import controls, deliver, diagnostics
@@ -61,9 +63,9 @@ MODEL = os.getenv("MODEL") or "qwen4-35b-a3b-abliterated"
 DEEP_MODEL = os.getenv("DEEP_MODEL") or MODEL
 VISION_MODEL = os.getenv("VISION_MODEL")  # модель для картинок, если основная их не видит
 ART_MODEL = os.getenv("ART_MODEL")  # модель для рисования кодом (по умолчанию DEEP_MODEL)
-ART_MAX_TOKENS = int(os.getenv("ART_MAX_TOKENS") or 24000)
-ART_EFFORT = os.getenv("ART_EFFORT") or "medium"  # low экономит лимит
-ART_ROUNDS = int(os.getenv("ART_ROUNDS") or 3)  # сколько раз посмотреть и поправить, 0 = не смотреть
+ART_MAX_TOKENS = int(os.getenv("ART_MAX_TOKENS") or 4096)
+ART_EFFORT = os.getenv("ART_EFFORT") or "low"  # low экономит лимит
+ART_ROUNDS = int(os.getenv("ART_ROUNDS") or 0)  # сколько раз посмотреть и поправить, 0 = не смотреть
 TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
 TIMEOUT = int(os.getenv("TIMEOUT") or 120)
 DEEP_TIMEOUT = int(os.getenv("DEEP_TIMEOUT") or 300)
@@ -532,7 +534,7 @@ async def collect(handler, message: Message, data):
         return await handler(selected, data)
 
 
-COOLDOWN = int(os.getenv("COOLDOWN") or 60)  # секунд между запросами одного человека
+COOLDOWN = int(os.getenv("COOLDOWN") or 5)  # секунд между запросами одного человека
 last_request: dict[int, float] = {}
 warned: set[int] = set()
 
@@ -555,7 +557,7 @@ async def cooldown(handler, message: Message, data):
             # предупреждаем один раз, дальше молчим, чтобы самим не флудить
             if uid not in warned:
                 warned.add(uid)
-                await message.reply(f"Не части: один запрос в минуту. Жди {int(left) + 1} сек.")
+                await message.reply(f"Подожди {int(left) + 1} сек.")
             return
         last_request[uid] = time.monotonic()
         warned.discard(uid)
@@ -752,7 +754,7 @@ async def complete(messages: list, deep: bool = False, tools: list | None = None
     has_media = any(isinstance(m["content"], list) for m in messages)
     timeout = aiohttp.ClientTimeout(total=DEEP_TIMEOUT if deep else TIMEOUT)
     if art:  # в потоке важна не общая длина, а пауза между кусками
-        timeout = aiohttp.ClientTimeout(total=900, sock_read=240)
+        timeout = aiohttp.ClientTimeout(total=55, sock_read=30)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for number, (key, url, model) in enumerate(PROVIDERS, 1):
@@ -1205,13 +1207,13 @@ async def svg_draw(
         return better, new_source
 
     answer = await art_ask(SVG_SYSTEM, prompt, images=refs)
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             image, shots = await build(answer)
             break
         except Exception as e:
             log.warning("SVG не отрисовался: %s", e)
-            if attempt == 2:
+            if attempt == 1:
                 raise ApiError("Модель не смогла нарисовать, попробуй ещё раз.")
             answer = await art_ask(
                 SVG_SYSTEM,
@@ -1447,7 +1449,7 @@ async def make_animation(
         if scene is None:
             raise ApiError("Не смог внести правку, попробуй описать точнее.")
     else:
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 source = await art_ask(system, prompt)
                 scene, shots = await build(source)
@@ -1455,8 +1457,10 @@ async def make_animation(
             except Exception as e:
                 if isinstance(e, ApiError) and e.status:
                     raise
-                if attempt == 2:
-                    raise ApiError("Не удалось собрать сцену. Уточни действие или сократи описание.") from e
+                if attempt == 1:
+                    raise ApiError(
+                        "Не получил корректную сцену. Для короткого ролика напиши «Сделай видео … 4 секунды» без вложений."
+                    ) from e
                 log.warning("Кривой план анимации, попытка %s", attempt + 1)
                 prompt = request + f"\nОшибка сцены: {str(e)[:220]}. Исправь и верни полный JSON."
         better, source = await refine(system, prompt, source, shots, build)
@@ -2708,12 +2712,24 @@ async def studio_render(message, bot, project, request, command, job):
                 raise ApiError("Пример /range 1 3")
             opts.update(start=float(parts[0]), end=float(parts[1]))
             request = ""
-        plan = await director.plan(request, old, project["mode"])
+        kind = (
+            quick.intent(request) if not old and not files and project["mode"] in ("NORMAL", "FAST") else None
+        )
+        result = None
+        if kind:
+            async with asyncio.timeout(QUICK_SECONDS):
+                plan, result = await quick_render(job, request, kind, folder, opts["preview"])
+            plan = normalize(plan, meta)
+        else:
+            async with asyncio.timeout(120 if project["mode"] in ("NORMAL", "FAST") else 240):
+                plan = await director.plan(request, old, project["mode"])
         if command == "sheet":
             opts["times"] = [plan["duration"] * (i + 0.5) / 6 for i in range(6)]
         if command == "range" and plan.get("output") == "png":
             raise ApiError("Для отрезка нужен видеопроект.")
-        result = await job.run("render", files, folder, plan=plan, meta=meta, options=opts)
+        if result is None:
+            async with asyncio.timeout(75 if opts["preview"] else 510):
+                result = await job.run("render", files, folder, plan=plan, meta=meta, options=opts)
         job.status = "Отправляю результат"
         await deliver(
             message, result["path"], opts["preview"], director.notes + result["warnings"], command == "original"
@@ -3029,37 +3045,134 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     ][-6:]
 
 
-async def handle(message: Message, request: str, bot: Bot, deep: bool = False) -> None:
+QUICK_SECONDS = 75
+
+
+async def quick_render(job, request, kind, folder, preview=False):
+    fmt, system = quick.prompt(request, kind)
+    started = asyncio.get_running_loop().time()
+    for attempt in range(2):
+        job.status = "Рисую слои" if not attempt else "Исправляю разметку"
+        remaining = 52 - (asyncio.get_running_loop().time() - started)
+        if remaining < 5:
+            break
+        try:
+            async with asyncio.timeout(remaining):
+                answer = await art_once(system, request[:3000])
+        except TimeoutError:
+            raise ApiError("Модель не успела нарисовать за 52 с. Запрос остановлен.")
+        try:
+            plan = quick.unpack(answer, request, kind, fmt)
+        except (ValueError, ET.ParseError, OverflowError) as exc:
+            log.warning("Ошибка разметки, попытка %s: %s", attempt + 1, type(exc).__name__)
+            system += " Верни компактный полный SVG, проверь кавычки и закрой теги. До 900 токенов."
+            continue
+        try:
+            result = await job.run("render", [], folder, plan=plan, meta=[], options={"preview": preview})
+            if any("пустой кадр" in warning for warning in result["warnings"]):
+                raise ValueError("Пустой кадр")
+            return plan, result
+        except (ValueError, ApiError) as exc:
+            if isinstance(exc, ApiError) and any(
+                k in str(exc) for k in ("время обработки", "Обработчик остановлен", "кодирования", "FFmpeg")
+            ):
+                raise
+            log.warning("Быстрая сцена, попытка %s: %s", attempt + 1, type(exc).__name__)
+            system += " Верни компактный полный SVG, проверь кавычки и закрой теги. До 900 токенов."
+    raise ApiError("Модель вернула повреждённый рисунок. Рендер остановлен, предыдущая версия сохранена.")
+
+
+async def quick_send(message, request, kind, folder, job):
+    if (
+        kind == "png"
+        and CF_ACCOUNT
+        and CF_TOKEN
+        and not re.search("кодом|svg|вектор|прозрачн|без фон", request, re.I)
+    ):
+        job.status = "Генерирую изображение"
+        try:
+            async with asyncio.timeout(18):
+                picture = await draw(request)
+        except (TimeoutError, ApiError) as e:
+            if "Фильтр" in str(e):
+                raise
+        else:
+            await message.reply_photo(BufferedInputFile(picture, "image.jpg"))
+            return
+    plan, result = await quick_render(job, request, kind, folder)
+    job.status = "Отправляю файл"
+    if kind == "png":
+        last_art[art_key(message, "svg")] = plan["layers"][0]["svg"]
+        data = BufferedInputFile.from_file(result["path"], filename="drawing.png")
+        if re.search(r"прозрачн|без фон|\bpng\b", request, re.I):
+            await message.reply_document(data)
+        else:
+            await message.reply_photo(data)
+    else:
+        caption = "Модель нарисовала один план, добавлено движение камеры." if "camera" in plan else None
+        data = BufferedInputFile.from_file(
+            result["path"], filename="clip." + ("gif" if kind == "gif" else "mp4")
+        )
+        if kind == "gif":
+            await message.reply_animation(data, caption=caption)
+        else:
+            await message.reply_video(data, caption=caption, supports_streaming=True)
+
+
+async def handle(message: Message, request: str, bot: Bot, deep: bool = False, force_photo=False) -> None:
     user_id = message.from_user.id if message.from_user else message.chat.id
     if user_id in busy or len(busy) >= MAX_PARALLEL * 3:
-        await message.reply("Подожди, я ещё занят.")
+        await message.reply("Подожди, я ещё занят. /stop — остановить.")
         return
+    key = user_key(message)
+    kind = "png" if force_photo else None
+    if not force_photo and not deep and not media_of(message) and not media_of(message.reply_to_message):
+        kind = quick.intent(request)
+        if any(time.time() - t < 900 for t, _ in recent_media.get(key, [])) and re.search(
+            r"эт[иоу]|референс|исходник|прислан|с фото|на фото|по фото|из них", request, re.I
+        ):
+            kind = None
     busy.add(user_id)
+    job = JOBS[key] = Job()
     status = None
     try:
-        status = await message.reply("Делаю..." if WANTS.search(request) else "Генерирую...")
-        async with semaphore:
-            with tempfile.TemporaryDirectory() as folder:
-                await agent(message, request, bot, folder, deep)
+        async with asyncio.timeout(QUICK_SECONDS if kind else 150 if not deep else 300):
+            status = await message.reply(
+                "Рисую…" if kind == "png" else "Собираю ролик…" if kind else "Обрабатываю…",
+                reply_markup=controls(user_id, running=True),
+            )
+            async with semaphore:
+                with tempfile.TemporaryDirectory() as folder:
+                    if kind:
+                        await quick_send(message, request, kind, folder, job)
+                    else:
+                        job.status = "Обрабатываю запрос"
+                        await agent(message, request, bot, folder, deep)
+    except asyncio.CancelledError:
+        if not job.cancelled:
+            raise
+        await message.reply("Запрос остановлен.")
+    except TimeoutError:
+        await message.reply("Лимит ожидания истёк. Остановил задачу на этапе «" + job.status + "».")
     except ApiError as e:
         await message.reply(str(e))
     except Exception:
         log.exception("Ошибка обработки")
-        await message.reply("Не получилось, попробуй ещё раз.")
+        await message.reply("Не получилось завершить этап «" + job.status + "».")
     finally:
+        JOBS.pop(key, None)
         busy.discard(user_id)
         if status:
             try:
                 await status.delete()
-            except TelegramBadRequest:
+            except TelegramAPIError:
                 pass
 
 
 @dp.message(F.text.regexp(CMD) | F.caption.regexp(CMD))
 async def command(message: Message, bot: Bot):
     bang1, target, bang2, request = CMD.match(message.text or message.caption).groups()
-    me = await bot.me()
-    if target and target.lower() != me.username.lower():
+    if target and target.lower() != (await bot.me()).username.lower():
         return
     request = (request or "").strip()
     if not request:
@@ -3102,35 +3215,13 @@ async def draw(prompt: str) -> bytes:
 @dp.message(F.text.regexp(PHOTO_CMD))
 async def photo(message: Message, bot: Bot):
     target, request = PHOTO_CMD.match(message.text).groups()
-    me = await bot.me()
-    if target and target.lower() != me.username.lower():
+    if target and target.lower() != (await bot.me()).username.lower():
         return
     request = (request or "").strip()
     if not request:
         await message.reply("Напиши, что нарисовать: /фото кот в космосе")
         return
-    user_id = message.from_user.id if message.from_user else message.chat.id
-    if user_id in busy:
-        await message.reply("Подожди, предыдущий запрос ещё обрабатывается.")
-        return
-    busy.add(user_id)
-    try:
-        status = await message.reply("Рисую...")
-        async with semaphore:
-            try:
-                prompt = await ask(
-                    "Переведи на английский описание картинки. Выведи только перевод:\n" + request[:1000]
-                )
-            except ApiError:
-                prompt = request
-            await send_picture(
-                message, prompt, request[:1500], bool(re.search(r"кодом|svg|вектор", request, re.I))
-            )
-        await status.delete()
-    except ApiError as e:
-        await message.reply(str(e))
-    finally:
-        busy.discard(user_id)
+    await handle(message, request, bot, force_photo=True)
 
 
 @dp.message(

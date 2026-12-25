@@ -1,6 +1,7 @@
 """Представление и маршрутизация действий студии."""
 
 import asyncio
+import logging
 import math
 import os
 import subprocess
@@ -29,6 +30,64 @@ HELP = (
     "/fx — эффекты · /diagnostics — состояние · /stop — остановить\n"
     "Планы и ссылки Telegram хранятся на диске до /clear. Через 30 минут открой /studio для продолжения."
 )
+
+
+class FloodControl:
+    """Share Telegram's pause across sends and edits in one chat, including all topics."""
+
+    def __init__(self):
+        self.until = {}
+
+    def defer(self, chat, seconds):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        if deadline <= self.until.get(chat, 0):
+            return
+        self.until[chat] = deadline
+
+        def expire():
+            if self.until.get(chat) == deadline:
+                self.until.pop(chat, None)
+
+        loop.call_at(deadline, expire)
+
+    async def __call__(self, make_request, bot, method):
+        chat = getattr(method, "chat_id", None)
+        name = method.__api_method__
+        if (
+            chat is None
+            or not name.startswith(("send", "editMessage", "copyMessage", "forwardMessage"))
+            or name == "sendChatAction"
+        ):
+            return await make_request(bot, method)
+        loop = asyncio.get_running_loop()
+        while True:
+            while (delay := self.until.get(chat, 0) - loop.time()) > 0:
+                await asyncio.sleep(delay)
+            # Reserve a slot before yielding so simultaneous jobs cannot burst after a pause.
+            if str(chat).startswith("-"):
+                self.defer(chat, 3.25)
+            try:
+                return await make_request(bot, method)
+            except TelegramRetryAfter as exc:
+                delay = max(1, exc.retry_after) + 0.5
+                self.defer(chat, delay)
+                logging.info("Telegram %s: повтор через %.1f с", name, delay)
+                # Only retry explicit rejections. A network timeout may mean it was delivered.
+
+
+async def report_failure(message, status, updater, text):
+    await clear_status(None, updater)
+    if status is not None:
+        try:
+            await status.edit_text(text)
+            return
+        except (TelegramAPIError, TimeoutError):
+            pass
+    try:
+        await message.reply(text)
+    except (TelegramAPIError, TimeoutError):
+        logging.warning("Telegram не принял сообщение об ошибке")
 
 
 async def update_status(message, job, interval=1.2):

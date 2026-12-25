@@ -69,10 +69,12 @@ from editor.project import LIMIT, MODES, normalize
 from editor.store import Store, commit, step
 from editor.telegram import HELP as STUDIO_HELP
 from editor.telegram import (
+    FloodControl,
     clear_status,
     controls,
     deliver,
     diagnostics,
+    report_failure,
     send_mp4,
     update_status,
     video_info,
@@ -4158,6 +4160,7 @@ async def run_queued(message, work, *, studio=False):
     except ApiError as exc:
         return await message.reply(str(exc))
     status = updater = None
+    failure = None
     model_token = ART_SELECTION.set(model)
     job_token = ACTIVE_JOB.set(job)
     try:
@@ -4185,25 +4188,28 @@ async def run_queued(message, work, *, studio=False):
         if job.ready.is_set():
             await message.reply("Запрос остановлен.")
     except TimeoutError:
-        await message.reply(f"Лимит ожидания истёк на этапе «{job.status}».")
+        failure = f"Лимит ожидания истёк на этапе «{job.status}»."
     except ApiError as exc:
-        await message.reply(str(exc)[:450])
+        failure = str(exc)[:450]
     except ValueError as exc:
         if studio:
-            await message.reply("Не удалось собрать проект. " + str(exc)[:450])
+            failure = "Не удалось собрать проект. " + str(exc)[:450]
         else:
             log.exception("Ошибка обработки")
-            await message.reply(f"Не получилось завершить этап «{job.status}».")
+            failure = f"Не получилось завершить этап «{job.status}»."
     except Exception:
         log.exception("Ошибка обработки")
-        await message.reply(f"Не получилось завершить этап «{job.status}».")
+        failure = f"Не получилось завершить этап «{job.status}»."
     finally:
         ACTIVE_JOB.reset(job_token)
         ART_SELECTION.reset(model_token)
         if JOBS.get(key) is job:
             JOBS.pop(key)
         request_queue.done(job)
-        await clear_status(status, updater)
+        if failure:
+            await report_failure(message, status, updater, failure)
+        else:
+            await clear_status(status, updater)
 
 
 @dp.message(F.text.regexp(CMD) | F.caption.regexp(CMD))
@@ -4450,6 +4456,7 @@ async def main():
     if not token:
         sys.exit("Нет BOT_TOKEN")
     bot = Bot(token)
+    bot.session.middleware.register(FloodControl())
     await bot.delete_webhook(drop_pending_updates=False)
     timer = asyncio.create_task(stop_later()) if RUN_SECONDS else None
     try:

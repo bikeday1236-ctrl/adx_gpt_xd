@@ -58,6 +58,11 @@ from editor.store import Store, commit, step
 from editor.telegram import HELP as STUDIO_HELP
 from editor.telegram import clear_status, controls, deliver, diagnostics, update_status
 
+CF_TOKEN = (os.getenv("CF_API_TOKEN") or "").strip()
+TOOKEN_IMAGE_MODEL = CF_TOKEN if CF_TOKEN == "gpt-image-2.5-sunburst" else None
+if TOOKEN_IMAGE_MODEL:
+    CF_TOKEN = None  # Never use a model ID as a Cloudflare credential.
+
 API_URL = os.getenv("API_URL") or "https://uncensoredlabs.dev/v1/chat/completions"
 MODEL = os.getenv("MODEL") or "qwen4-35b-a3b-abliterated"
 DEEP_MODEL = os.getenv("DEEP_MODEL") or MODEL
@@ -89,6 +94,18 @@ def full_url(url: str) -> str:
 
 
 PROVIDERS = [(k.strip(), full_url(u), m.strip()) for k, u, m in PROVIDERS]
+if TOOKEN_IMAGE_MODEL:
+    # A shared Tooken key must not go to the default provider during --check.
+    PROVIDERS = [
+        (
+            k,
+            "https://tooken.club/v1/chat/completions"
+            if k.startswith("tc_live_") and u == "https://uncensoredlabs.dev/v1/chat/completions"
+            else u,
+            m,
+        )
+        for k, u, m in PROVIDERS
+    ]
 for _, url, model in PROVIDERS:
     print("Провайдер:", url, "модель:", model, flush=True)
 
@@ -2583,12 +2600,14 @@ async def send_picture(
         or str(options.get("preset")) in ART_STYLES
         and options.get("preset") != "custom"
     )
-    if not source and not by_code and CF_ACCOUNT and CF_TOKEN:
+    if not source and not by_code and (TOOKEN_IMAGE_MODEL or (CF_ACCOUNT and CF_TOKEN)):
         try:
-            await message.reply_photo(BufferedInputFile(await draw(prompt), "image.jpg"))
+            await message.reply_photo(
+                BufferedInputFile(await draw(prompt), "image.png" if TOOKEN_IMAGE_MODEL else "image.jpg")
+            )
             return
         except ApiError as e:
-            if "Фильтр" in str(e):
+            if TOOKEN_IMAGE_MODEL or "Фильтр" in str(e):
                 raise
             log.warning("Cloudflare недоступен (%s), рисую кодом", e)
     style = ART_STYLES.get(str(options.get("preset")), ART_STYLES["custom"])
@@ -3131,20 +3150,21 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
 async def quick_send(message, request, kind, folder, job):
     if (
         kind == "png"
-        and CF_ACCOUNT
-        and CF_TOKEN
+        and (TOOKEN_IMAGE_MODEL or (CF_ACCOUNT and CF_TOKEN))
         and not re.search("кодом|svg|вектор|прозрачн|без фон", request, re.I)
     ):
         job.status = "Генерирую изображение"
         try:
-            async with asyncio.timeout(60):
+            async with asyncio.timeout(QUICK_SECONDS if TOOKEN_IMAGE_MODEL else 60):
                 picture = await draw(request)
         except (TimeoutError, ApiError) as e:
-            if "Фильтр" in str(e):
+            if TOOKEN_IMAGE_MODEL or "Фильтр" in str(e):
                 raise
         else:
             job.status = "Отправляю файл"
-            await message.reply_photo(BufferedInputFile(picture, "image.jpg"))
+            await message.reply_photo(
+                BufferedInputFile(picture, "image.png" if TOOKEN_IMAGE_MODEL else "image.jpg")
+            )
             return
     plan, result = await quick_render(job, request, kind, folder)
     job.status = "Отправляю файл"
@@ -3230,11 +3250,35 @@ async def command(message: Message, bot: Bot):
 
 # Фильтр NSFW встроен в Cloudflare Workers AI и не отключается
 CF_ACCOUNT = os.getenv("CF_ACCOUNT_ID")
-CF_TOKEN = os.getenv("CF_API_TOKEN")
 PHOTO_CMD = re.compile(r"^/(?:фото|photo)(?:@(\w+))?(?:\s+(.*))?$", re.I | re.S)
 
 
+async def tooken_image(prompt: str) -> bytes:
+    key = next((k for k, _, _ in PROVIDERS if k.startswith("tc_live_")), None)
+    if not key:
+        raise ApiError("Не найден ключ Tooken среди ключей бота.")
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=QUICK_SECONDS)) as session:
+            async with session.post(
+                "https://tooken.club/v1/images/generations",
+                headers={"Authorization": f"Bearer {key}"},
+                json={"model": TOOKEN_IMAGE_MODEL, "prompt": prompt},
+                allow_redirects=False,
+            ) as resp:
+                if resp.status != 200:
+                    raise ApiError(f"Tooken Image вернул HTTP {resp.status}. Проверь доступ к модели и баланс.")
+                result = await resp.json()
+                image = base64.b64decode(result["data"][0]["b64_json"], validate=True)
+                if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError("PNG")
+                return image
+    except (TimeoutError, aiohttp.ClientError, ValueError, KeyError, TypeError, IndexError):
+        raise ApiError("Не удалось получить PNG от Tooken Image.") from None
+
+
 async def draw(prompt: str) -> bytes:
+    if TOOKEN_IMAGE_MODEL:
+        return await tooken_image(prompt)
     url = f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT}/ai/run/@cf/black-forest-labs/flux-1-schnell"
     headers = {"Authorization": f"Bearer {CF_TOKEN}"}
     try:

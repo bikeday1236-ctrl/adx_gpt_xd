@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     env:
+      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
       UNCENSOREDLABS_KEY_1: ${{ secrets.UNCENSOREDLABS_KEY_1 }}
       UNCENSOREDLABS_KEY_2: ${{ secrets.UNCENSOREDLABS_KEY_2 }}
       VISION_MODEL: ${{ vars.VISION_MODEL }}

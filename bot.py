@@ -22,6 +22,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections import Counter
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -187,6 +188,7 @@ HELP = (
     "/presets — стили, форматы и примеры монтажа\n"
     "Для исходника напиши «напиши код», для ролика — «сделай 3D-видео на 1 минуту».\n"
     "/progress — ход работы и очередь в этой теме\n"
+    "/continue — ответь на свой partial.txt, чтобы дописать код\n"
     "/stop — остановить текущую задачу, /stop queue — убрать ожидающие, /stop all — отменить всё в этой теме\n"
     "/забудь — удалить твои сообщения из памяти бота\n"
     "/help — справка"
@@ -1150,8 +1152,14 @@ async def read_reply(resp, *, scene_parts=None) -> dict:
         if body.get("error"):
             raise provider.failure(body["error"])
         choice = (body.get("choices") or [{}])[0]
-        if body.get("status") == "incomplete" and not choice.get("finish_reason"):
-            choice = {**choice, "finish_reason": "incomplete"}
+        if body.get("status") == "incomplete" and choice.get("finish_reason") in (None, "incomplete"):
+            details = body.get("incomplete_details")
+            reason = details.get("reason") if isinstance(details, dict) else None
+            if not isinstance(reason, str) or (
+                reason not in continuation.TRUNCATED and reason != "content_filter"
+            ):
+                reason = "incomplete"
+            choice = {**choice, "finish_reason": reason}
         result = reply_delta(choice)
         if choice.get("finish_reason") in continuation.TRUNCATED:
             if scene_parts is not None:
@@ -1346,7 +1354,7 @@ async def complete_once(
                                     not cap
                                     and expand
                                     and status in (400, 422)
-                                    and isinstance(cause, provider.InputError)
+                                    and isinstance(cause, provider.ContextLimit)
                                     and payload.get(key_limit, 0) > 16384
                                 ):
                                     cap = 16384
@@ -1687,7 +1695,8 @@ def scene_fragment(raw):
     """Only resume visible SVG or JSON. Normal scene validation still runs afterwards."""
     text = re.sub(r"<think>.*?(?:</think>|$)", "", raw, flags=re.S)
     text = re.sub(r"^\s*```(?:xml|svg|json)?\s*", "", text, flags=re.I).lstrip()
-    text = re.sub(r"\s*```\s*$", "", text)
+    if text.rstrip().endswith("```"):
+        text = text.rstrip()[:-3].rstrip()
     if not text or len(text) > (160000 if text.startswith("{") else 60000) or "<tool_call>" in text:
         return "", False
     if re.match(r"<svg\b", text, re.I):
@@ -1712,6 +1721,7 @@ async def art_once(
     images: list | None = None,
     *,
     optional=False,
+    base_pass=False,
 ) -> str:
     messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     if images and not previous:
@@ -1728,13 +1738,19 @@ async def art_once(
     prefix = ""
     reasons = []
     expand = False
+    stalled = False
+    compact = False
     for part_index in range(1 if optional else continuation.MAX_PARTS):
         retry = messages
         if prefix:
             await retry_notice(
                 f"Продолжаю сцену · часть {part_index + 1}/{continuation.MAX_PARTS} · {len(prefix)} символов"
             )
-            retry = continuation.resume(messages, prefix, scene=True)
+            retry = continuation.resume(messages, prefix, scene=True, compact=compact)
+            if stalled:
+                retry[-1]["content"] += (
+                    " Верни только ближайшую часть документа, сохрани уже созданные объекты."
+                )
         elif part_index:
             await retry_notice(
                 "Модель исчерпала токены · запрашиваю короткую сцену"
@@ -1749,12 +1765,21 @@ async def art_once(
             )
         try:
             response = await complete(
-                retry, art=True, plain_art=bool(part_index and not prefix and not expand), expand=expand
+                retry,
+                art=True,
+                plain_art=bool(part_index and not prefix and not expand),
+                expand=expand,
+                retry_stream=stalled or (base_pass and not part_index),
             )
             expand = False
             tail = continuation.visible(response.get("content"))
             failed = False
         except ApiError as exc:
+            if isinstance(exc, provider.ContextLimit) and not compact and len(prefix) > 6000:
+                compact = True
+                expand = False
+                reasons.append(str(exc))
+                continue
             if exc.status not in provider.TRANSIENT:
                 raise
             tail = continuation.visible(getattr(exc, "partial", ""))
@@ -1784,10 +1809,15 @@ async def art_once(
             piece, ready = scene_fragment(continuation.join(prefix, tail))
             if ready:
                 return piece
-        if piece and piece != prefix:
+        if piece and piece != prefix and tail.strip():
             prefix = piece
+            stalled = False
             continue
-        if part_index or optional:
+        # A timeout while requesting the next piece must not discard the earlier response.
+        if prefix and not stalled:
+            stalled = True
+            continue
+        if part_index or optional or base_pass:
             break
     if len(reasons) >= 2 and not prefix:
         raise ApiError(f"После двух попыток сцена не готова. 1/2 — {reasons[0]} 2/2 — {reasons[-1]}", 502)
@@ -2400,7 +2430,7 @@ async def forget(message: Message):
     for job in list(busy.get(message.from_user.id, ())):
         if job.key[:2] == user_key(message)[:2]:
             job.stop()
-    for cache in (dialog, recent_media, last_art, PROJECTS):
+    for cache in (dialog, recent_media, last_art, PROJECTS, code_drafts):
         for key in list(cache):
             if key[:2] == user_key(message)[:2]:
                 cache.pop(key, None)
@@ -3720,6 +3750,9 @@ async def studio_command(message: Message, bot: Bot):
         STORE.clear(key)
         recent_media.pop(key, None)
         dialog.pop(key, None)
+        for draft_key in list(code_drafts):
+            if draft_key[:3] == key:
+                del code_drafts[draft_key]
         return await message.reply("Проект, ссылки на файлы и версии удалены.")
     project = current_project(message, command == "studio", restore=True)
     if command == "studio":
@@ -3797,6 +3830,82 @@ async def run_studio(message, bot, project, request, command, job):
     await studio_render(message, bot, project, request, command, job)
 
 
+@dataclass(frozen=True)
+class CodeTask:
+    request: str
+    prompt: str
+    items: list
+    history: list
+    deep: bool
+
+
+# Keep only the request and Telegram media references. The draft itself stays in Telegram.
+code_drafts: dict[tuple, CodeTask] = {}
+
+
+async def write_source(message, bot, folder, task, selected, *, prefix=""):
+    files = await download(task.items, bot, folder)
+    native = any(f[0] == "video" for f in files) and await supports_video(folder)
+    parts, notes = await look(files, folder, native)
+    text = task.prompt + (f"\n\nПрислано файлов: {len(files)}.\n{notes}" if files else "")
+    content = [{"type": "text", "text": text}, *parts] if parts else text
+    website = production.html_request(task.request)
+    messages = [
+        {"role": "system", "content": continuation.HTML_PROMPT if website else continuation.CODE_PROMPT},
+        *task.history,
+        {"role": "user", "content": content},
+    ]
+    generate = partial(complete, deep=task.deep, selected=selected, creative=True, source=True)
+    code, reason = await continuation.source(messages, generate, retry_notice, html=website, prefix=prefix)
+    key = user_key(message)
+    if reason:
+        if code == prefix:
+            raise ApiError("Продолжение не получено. Черновик остался прежним. " + reason[:250])
+        data = code.encode()
+        resumable = bool(key[1] and not message.sender_chat and len(data) <= MEDIA_LIMIT)
+        hint = " Для продолжения ответь на файл командой /continue в течение 30 минут." if resumable else ""
+        sent = await message.reply_document(
+            BufferedInputFile(data, "partial.txt"),
+            caption="⚠️ Код не завершён. " + reason[:250] + hint,
+        )
+        if resumable:
+            draft_key = (*key, sent.message_id)
+            if len(code_drafts) >= 128:
+                del code_drafts[next(iter(code_drafts))]
+            code_drafts[draft_key] = task
+            asyncio.get_running_loop().call_later(1800, code_drafts.pop, draft_key, None)
+        return
+    if website and (page := continuation.html_document(code)):
+        await message.reply_document(BufferedInputFile(page.encode(), "index.html"))
+    else:
+        await send(message, code)
+    remember_answer(key, task.request, code)
+
+
+@dp.message(Command("continue"))
+async def continue_code(message: Message, bot: Bot):
+    reply = message.reply_to_message
+    key = (*user_key(message), reply.message_id if reply else None)
+    if not reply or not reply.document or message.sender_chat or key not in code_drafts:
+        return await message.reply(
+            "Ответь на свой свежий partial.txt в той же теме. Черновик доступен до 30 минут и до перезапуска бота."
+        )
+
+    async def work(job):
+        # Recheck inside the queue so two commands cannot consume the same draft.
+        task = code_drafts.get(key)
+        if task is None:
+            raise ApiError("Этот черновик уже обработан или срок его действия истёк.")
+        job.status = "Загружаю черновик"
+        with tempfile.TemporaryDirectory() as folder:
+            _, path, _ = (await download([("draft", reply.document)], bot, folder))[0]
+            prefix = Path(path).read_bytes().decode("utf-8")
+            await write_source(message, bot, folder, task, ART_SELECTION.get(), prefix=prefix)
+        code_drafts.pop(key, None)
+
+    await run_queued(message, work)
+
+
 async def agent(message: Message, request: str, bot: Bot, folder: str, deep: bool) -> None:
     reply = message.reply_to_message
     key = user_key(message)
@@ -3854,6 +3963,12 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
 
     if montage and not any(kind in ("photo", "video") for kind, _ in items):
         raise ApiError("Для монтажа прикрепи фото или видео либо ответь на него командой «сделай эдит».")
+    if source:
+        prompt = build(request, reply_chain(message))
+        if group:
+            prompt += f"\nАвтор текущего запроса (данные): {author(message)}."
+        task = CodeTask(request, prompt, items[:10], list(dialog.get(key, [])), deep)
+        return await write_source(message, bot, folder, task, selected)
     files = await download(items, bot, folder)
     if simple_edit:
         if key in JOBS:
@@ -3864,9 +3979,7 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     native = any(f[0] == "video" for f in files) and await supports_video(folder)
 
     context = reply_chain(message)
-    if source:
-        prompt = build(request, context)
-    elif group and not files and GAME.search(request):
+    if group and not files and GAME.search(request):
         prompt = build(request, context) + game_block(message)
     else:
         prompt = build(request, context) + (
@@ -3879,19 +3992,6 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         parts, notes = await look(files, folder, use_native)
         text = prompt + (f"\n\nПрислано файлов: {len(files)}.\n{notes}" if files else "")
         content = [{"type": "text", "text": text}, *parts] if parts else text
-        if source:
-            website = production.html_request(request)
-            messages = [
-                {
-                    "role": "system",
-                    "content": continuation.HTML_PROMPT if website else continuation.CODE_PROMPT,
-                },
-                *dialog.get(key, []),
-                {"role": "user", "content": content},
-            ]
-            generate = partial(complete, deep=deep, selected=selected, creative=True, source=True)
-            code, reason = await continuation.source(messages, generate, retry_notice, html=website)
-            return {"content": code, "incomplete": reason}
         return await complete(
             [{"role": "system", "content": SYSTEM}, *dialog.get(key, []), {"role": "user", "content": content}],
             deep,
@@ -3907,8 +4007,6 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     try:
         answer = await think(native)
     except ApiError as e:
-        if source:
-            raise
         if native:
             try:
                 answer = await think(False)
@@ -3920,20 +4018,6 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
             answer = {}  # модель не видит картинки, но монтировать всё равно можно
         else:
             raise
-    if source:
-        said = answer["content"]
-        if answer.get("incomplete"):
-            await message.reply_document(
-                BufferedInputFile(said.encode(), "partial.txt"),
-                caption="⚠️ Код не завершён. Сохранил полученную часть. " + answer["incomplete"][:250],
-            )
-        else:
-            if production.html_request(request) and (page := continuation.html_document(said)):
-                await message.reply_document(BufferedInputFile(page.encode(), "index.html"))
-            else:
-                await send(message, said)
-            remember_answer(key, request, said)
-        return
     calls = tool_calls(answer)
     if not calls and montage and not clean(answer.get("content")):
         calls = [("make_edit", local_edit(request, files))]
@@ -3975,24 +4059,16 @@ def remember_answer(key, request, said):
 
 
 async def compact_world(system, request):
-    """One small, independent call after the full scene and its retry failed upstream."""
+    """Allow continuations for a partial base without restarting on another empty response."""
     await retry_notice("Сбой API · собираю 3D-сцену по частям")
     await asyncio.sleep(2)
-    messages = [
-        {"role": "system", "content": system + scene3d.BASE_PASS},
-        {"role": "user", "content": request[:8000]},
-    ]
     try:
-        response = await complete(messages, art=True, retry_stream=True)
-        raw = response.get("content") or ""
+        answer = await art_once(system + scene3d.BASE_PASS, request[:8000], base_pass=True)
     except ApiError as exc:
         if exc.status not in provider.TRANSIENT:
             raise
-        raw = getattr(exc, "partial", "")
-        if not scene_fragment(raw)[1]:
-            raise ApiError(f"Не удалось получить даже основу сцены. {exc}", exc.status) from exc
-    answer, ready = scene_fragment(raw)
-    if not ready:
+        raise ApiError(f"Не удалось получить основу сцены. {exc}", exc.status) from exc
+    if not scene_fragment(answer)[1]:
         raise ApiError("API не передал законченную основу 3D-сцены.", 502)
     return answer
 

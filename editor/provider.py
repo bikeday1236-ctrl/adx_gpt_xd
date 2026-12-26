@@ -35,6 +35,10 @@ class InputError(ApiError):
     """Changing effort or transport cannot fix these inputs."""
 
 
+class ContextLimit(InputError):
+    """The prompt and requested output exceeded the model context."""
+
+
 def failure(error, http=None):
     if isinstance(error, str):
         try:
@@ -52,7 +56,7 @@ def failure(error, http=None):
     if re.search(r"content[_ -]?filter|moderation|safety|policy.violation|refusal", data):
         return ApiError("Фильтр модели отклонил запрос.", 403)
     if re.search(r"context[_ ]length|context window|too many tokens|prompt.too.long", data):
-        return InputError("Запрос не помещается в контекст модели. Сократи описание или число вложений.", 400)
+        return ContextLimit("Запрос не помещается в контекст модели. Сократи описание или число вложений.", 400)
     if re.search(
         r"(?:image|vision|multimodal).{0,40}(?:unsupported|not supported)|does not support.{0,25}image", data
     ):

@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -29,6 +30,7 @@ class LongOutputs(unittest.IsolatedAsyncioTestCase):
         for name, value in [
             ("COOLDOWN", 0),
             ("dialog", {}),
+            ("code_drafts", {}),
             ("PROVIDERS", [("key", "url", "gpt-test")]),
             ("reply_model", lambda _: "gpt-test"),
             ("ART_MODEL", None),
@@ -229,6 +231,22 @@ class LongOutputs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data, "def demo():\n    pass")
         self.assertFalse(why)
 
+    async def test_incomplete_token_reason_and_filter(self):
+        body = {
+            **reply(None, "incomplete"),
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+        }
+        post = self.responses(body, reply("ok"))
+        with patch.dict(os.environ, {"CODE_MAX_TOKENS": ""}):
+            await self.b.handle(self.msg, "напиши код python", None)
+        self.assertEqual(post.call_args.kwargs["json"]["max_tokens"], 32768)
+        body["incomplete_details"]["reason"] = "content_filter"
+        post = self.responses(body)
+        with self.assertRaisesRegex(ApiError, "Фильтр"):
+            await self.b.art_once("world3d", "test")
+        self.assertEqual(post.call_count, 1)
+
     async def test_long_prompt_review(self):
         job = Job()
         job.run = AsyncMock(return_value={"warnings": [], "path": "mock.mp4"})
@@ -248,6 +266,116 @@ class LongOutputs(unittest.IsolatedAsyncioTestCase):
         self.responses(body, body)
         with self.assertRaises(ApiError):
             await self.b.complete([], tools=self.b.TOOLS)
+
+    async def test_continue_html_after_two_timeouts(self):
+        title = "зделай хтмл сайт по фото"
+        photo = SimpleNamespace(file_id="photo", file_size=15)
+        original = self.msg.model_copy(update={"photo": [photo]})
+        prefix = "<!doctype html><html>\r\n<body>Part "
+        self.document.return_value = SimpleNamespace(message_id=108)
+        post = self.responses(
+            reply(prefix, "length"), (504, "timeout"), (504, "timeout"), reply("2</body></html>")
+        )
+        image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}}
+
+        async def download(file_id, destination):
+            if file_id == "saved":
+                Path(destination).write_bytes(self.document.await_args.args[0].data)
+
+        bot = AsyncMock()
+        bot.download.side_effect = download
+        draft = self.msg.model_copy(
+            update={"message_id": 108, "document": SimpleNamespace(file_id="saved", file_size=100)}
+        )
+        cmd = self.msg.model_copy(update={"text": "/continue", "reply_to_message": draft})
+        with patch.object(self.b, "look", AsyncMock(return_value=([image], "sample"))):
+            await self.b.handle(original, title, bot)
+            self.assertEqual(self.document.await_args.args[0].filename, "partial.txt")
+            self.assertIn("/continue", self.document.await_args.kwargs["caption"])
+            self.b.dialog[self.b.user_key(cmd)] = [{"role": "user", "content": "other question"}]
+            for other in (
+                {"from_user": SimpleNamespace(id=42)},
+                {"is_topic_message": True, "message_thread_id": 7},
+                {"chat": SimpleNamespace(id=-400)},
+                {"reply_to_message": None},
+            ):
+                await self.b.continue_code(cmd.model_copy(update=other), bot)
+            self.assertEqual(post.call_count, 3)
+            await self.b.continue_code(cmd, bot)
+            await self.b.continue_code(cmd, bot)
+        self.assertEqual([c.args[0] for c in bot.download.await_args_list], ["photo", "saved", "photo"])
+        self.assertEqual(post.call_count, 4)
+        msgs = post.call_args.kwargs["json"]["messages"]
+        self.assertNotIn("other question", str(msgs))
+        self.assertIn(image, msgs[1]["content"])
+        self.assertEqual(msgs[-2]["content"], prefix)
+        self.assertTrue(post.call_args_list[2].kwargs["json"]["stream"])
+        self.assertEqual(self.document.await_count, 2)
+        page = self.document.await_args.args[0]
+        self.assertEqual(page.filename, "index.html")
+        self.assertEqual(page.data.decode(), prefix + "2</body></html>")
+        self.assertFalse(self.b.code_drafts)
+
+    async def test_continue_no_progress_keeps_original(self):
+        self.document.return_value = SimpleNamespace(message_id=55)
+        original = "```python\ndef test():\n"
+        with patch.object(continuation, "MAX_PARTS", 1):
+            self.responses(reply(original, "length"), (504, "timeout"), reply("    pass\n```"))
+            await self.b.handle(self.msg, "напиши код python", None)
+            draft = self.msg.model_copy(
+                update={"message_id": 55, "document": SimpleNamespace(file_id="saved", file_size=100)}
+            )
+            cmd = self.msg.model_copy(update={"reply_to_message": draft})
+            bot = AsyncMock()
+            bot.download.side_effect = lambda file_id, destination: Path(destination).write_text(original)
+            await self.b.continue_code(cmd, bot)
+            self.assertEqual(self.document.await_count, 1)
+            self.assertTrue(self.b.code_drafts)
+            with patch.object(self.b, "send", AsyncMock()) as send:
+                await self.b.continue_code(cmd, bot)
+                send.assert_awaited_once_with(cmd, original + "    pass\n```")
+            self.assertFalse(self.b.code_drafts)
+
+    async def test_timeout_in_middle_of_scene(self):
+        prefix = '{"objects":[{"id":"hero","shape":"box"},'
+        tail = '{"parent":"hero","shape":"cone"}]}'
+        post = self.responses(reply(prefix, "length"), (504, "timeout"), reply(tail))
+        result = await self.b.art_once("world3d", "3d")
+        self.assertEqual(result, prefix + tail)
+        world3d.validate(json.loads(result))
+        last = post.call_args.kwargs["json"]
+        self.assertEqual(last["messages"][-2]["content"], prefix)
+        self.assertTrue(last["stream"])
+
+    async def test_partial_base_after_504(self):
+        post = self.responses(
+            (504, "timeout"),
+            (504, "timeout"),
+            reply('{"objects":[', "length"),
+            reply('{"id":"a","shape":"box","spin":[0,20,0]}]}'),
+            reply('{"objects":[{"shape":"cone","parent":"a"}]}'),
+        )
+        job = Job()
+        job.run = AsyncMock(return_value={"warnings": [], "path": "test.mp4"})
+        with patch.object(self.b.asyncio, "sleep", AsyncMock()):
+            plan, _ = await self.b.quick_render(job, "создай 3д видео 2 минуты", "video", ".")
+        self.assertEqual(post.call_count, 5)
+        self.assertEqual(plan["duration"], 120)
+        self.assertEqual(len(plan["layers"][0]["world3d"]["objects"]), 2)
+
+    async def test_stalled_scene_is_bounded(self):
+        post = self.responses(reply('{"objects":[', "length"), (504, "timeout"), (504, "timeout"))
+        with self.assertRaisesRegex(ApiError, "Код сцены не завершён"):
+            await self.b.art_once("world3d", "3d")
+        self.assertEqual(post.call_count, 3)
+
+    async def test_scene_context_restart_only_trims_model_input(self):
+        prefix = '{"sky":"#113355","objects":[' + " " * 8000
+        tail = '{"shape":"box"}]}'
+        post = self.responses(reply(prefix, "length"), (400, "context_length_exceeded"), reply(tail))
+        answer = await self.b.art_once("world3d", "3d")
+        self.assertEqual(answer, prefix + tail)
+        self.assertEqual(post.call_args.kwargs["json"]["messages"][-2]["content"], prefix[-6000:])
 
     async def test_3d_many_parts(self):
         post = self.responses(

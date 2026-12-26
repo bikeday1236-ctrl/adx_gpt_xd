@@ -79,29 +79,35 @@ def resume(messages, prefix, scene=False, compact=False):
     ]
 
 
-async def source(messages, request, notice, *, html=False):
+async def source(messages, request, notice, *, html=False, prefix=""):
     """Return the answer and, only if interrupted, a reason to label the draft."""
-    prefix = ""
     reason = "Пустой ответ модели."
     compact = False
     stalled = 0
     expand = False
+    retry_stream = False
     for step in range(MAX_PARTS):
         base = [messages[0], messages[-1]] if compact else messages
-        if stalled and base:
+        if stalled and base and base[0]["role"] == "system":
             base = [dict(base[0]), *base[1:]]
             base[0]["content"] += SMALL_STEP
         prompt = resume(base, prefix, compact=compact) if prefix else base
-        if step:
+        if step or prefix:
             await notice(f"Продолжаю код · часть {step + 1}/{MAX_PARTS} · сохранено {len(prefix)} символов")
         try:
-            response = await request(prompt, plain_art=bool(stalled and not expand), expand=expand)
+            response = await request(
+                prompt,
+                plain_art=bool(stalled and not expand and not retry_stream),
+                expand=expand,
+                retry_stream=retry_stream,
+            )
+            retry_stream = False
             piece = visible(response.get("content"))
             expand = False
             interrupted = False
         except ApiError as exc:
             if (
-                isinstance(exc, provider.InputError)
+                isinstance(exc, provider.ContextLimit)
                 and not compact
                 and (len(messages) > 2 or len(prefix) > 6000)
             ):
@@ -113,6 +119,7 @@ async def source(messages, request, notice, *, html=False):
                     raise
                 return prefix, str(exc)
             piece = visible(getattr(exc, "partial", ""))
+            retry_stream = bool(prefix and exc.status in (504, 524) and not piece.strip())
             expand = isinstance(exc, OutputLimit) and not piece.strip()
             interrupted = True
             reason = str(exc)

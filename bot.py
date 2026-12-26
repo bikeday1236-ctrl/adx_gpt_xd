@@ -41,6 +41,7 @@ from aiogram.types import (
 
 from chat_import import ImportIssue, import_group
 from editor import production, provider, quick, scene3d
+from editor.clan import ClanTracker
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
 from editor.jobs import Job, RequestQueue
@@ -2247,6 +2248,32 @@ async def may_change_model(chat, user, bot):
     except TelegramAPIError:
         return False
     return member.status in ("creator", "administrator")
+
+
+clans = ClanTracker(db)
+
+
+@dp.message(Command("checkcb"))
+async def checkcb(message: Message, bot: Bot):
+    chat = message.chat.id
+    topic = topic_of(message)
+    off = (message.text or "").split()[1:] == ["off"]
+    if message.chat.type != "supergroup":
+        return await message.reply("Открой тему «Клан Батл» в группе и отправь /checkcb.")
+    if not clans.get(chat) or off:
+        if not topic or not await may_change_model(message.chat, message.from_user, bot):
+            return await message.reply(
+                "Для настройки администратор должен отправить /checkcb в теме «Клан Батл»."
+            )
+    try:
+        await clans.check(bot, chat, topic, off)
+    except TelegramAPIError:
+        return await message.reply("Не могу обновить тему КБ. Проверь доступ бота и открыта ли тема.")
+    except Exception as exc:
+        log.warning("B1ZE check failed (%s)", type(exc).__name__)
+        return await message.reply("Нет полных данных PS99. Проверю снова через 30 минут.")
+    if off:
+        await message.reply("Проверки КБ отключены.")
 
 
 @dp.message(Command("adx_model"))
@@ -4458,10 +4485,13 @@ async def main():
     bot = Bot(token)
     bot.session.middleware.register(FloodControl())
     await bot.delete_webhook(drop_pending_updates=False)
+    clan_task = asyncio.create_task(clans.run(bot))
     timer = asyncio.create_task(stop_later()) if RUN_SECONDS else None
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        clan_task.cancel()
+        await asyncio.gather(clan_task, return_exceptions=True)
         if timer:
             timer.cancel()
 

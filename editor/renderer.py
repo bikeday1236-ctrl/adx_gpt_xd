@@ -33,6 +33,8 @@ class Engine:
         still = p.get("output") == "png"
         if still and p["mode"] != "FAST":
             edge = 1920
+        if world3d.standalone(p) and p["duration"] > 60 and p["mode"] == "NORMAL":
+            edge = 960
         if preview:
             edge = 480 if p["mode"] == "FAST" or len(p["layers"]) > 12 else 640
             maxfps = 15
@@ -161,6 +163,10 @@ class Engine:
                 canvas = lerp(canvas, warp(result, parent @ m, w, h, True), amount)
                 continue
             src = self.source(o, env, key)
+            # A plain 3D frame is already opaque and canvas-sized.
+            if "world3d" in o and set(o) <= {"world3d", "id", "start", "end", "span", "phase"}:
+                canvas = src
+                continue
 
             def prepared(src=src, o=o, env=env, key=key):
                 return prepare(src, o, env, self.photo, self.history, key)

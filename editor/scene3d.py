@@ -18,6 +18,11 @@ PROMPT = (
 )
 
 
+LONG_GUIDE = """
+Для длинного ролика разбей действие на этапы, покажи развитие и завершение. Используй cameraKeys вместо camera, от 2 до 32 ключей [t,азимут,подъём,радиус,X,Y,Z,обзор]. Для главных подвижных объектов задай motion вместо pos/to/rot, 2–32 ключа [t,x,y,z,rx,ry,rz] в системе родителя. spin дополнительно вращает объект весь ролик. Во всех ключах t — доля всего ролика, строго возрастает от 0 до 1. Между ключами плавная интерполяция. Меняй постановку и движение по сюжету, не зацикливай один короткий фрагмент.
+"""
+
+
 def plan(scene, kind, fmt, seconds):
     validate(scene)
     return dict(
@@ -25,12 +30,15 @@ def plan(scene, kind, fmt, seconds):
         format=fmt,
         duration=seconds,
         mode="NORMAL",
-        fps=30,
+        fps=24 if seconds > 15 else 30,
         layers=[dict(id="world", world3d=scene)],
     )
 
 
-DEMO = re.compile(r"(?:демо\s*3\s*[дd]|3\s*[дd]\s*демо)(?:\s+\d+(?:[.,]\d+)?\s*(?:с(?:ек\w*)?|s))?[.! ]*", re.I)
+DEMO = re.compile(
+    r"(?:демо\s*3\s*[дd]|3\s*[дd]\s*демо)(?:\s+\d+(?:[.,]\d+)?\s*(?:с(?:ек\w*)?|s|мин(?:ут[аыу]?)?))?[.! ]*",
+    re.I,
+)
 
 
 def demo(request):

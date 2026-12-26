@@ -30,6 +30,29 @@ POST = re.compile(
 NO_POST = re.compile(r"\b(?:без (?:монтажа|[эе]дита)|не (?:монтируй|смонтируй))\b", re.I)
 
 
+def source_request(request):
+    """Explicit requests for source files take precedence over words inside the specification."""
+    action = CREATE_CODE.search(request) or re.match(
+        r"^(?:код|скрипт|нужен|нужна|нужно|хочу|переделай|допиши|разработай|составь|реализуй|сгенерь|напиши)\b",
+        request,
+        re.I,
+    )
+    if not action:
+        return False
+    if MEDIA.search(request) and re.search(
+        r"\b(?:кодом|с помощью кода|при помощи кода|без кода)\b", request, re.I
+    ):
+        return False
+    if re.search(
+        r"\b(?:код[ауы]?|скрипт\w*|исходник\w*|программ[уы]|функци[юи]|python|javascript|typescript|luau?|html|питон\w*|code|script)\b",
+        request,
+        re.I,
+    ):
+        return True
+    target = re.search(r"\b(?:сайт|приложение|игру|бота)\b", request, re.I)
+    return bool(target and not MEDIA.search(request[: target.start()]))
+
+
 def separate_outputs(request):
     """Keep joint image + video requests on the general multi-tool route."""
     return bool(

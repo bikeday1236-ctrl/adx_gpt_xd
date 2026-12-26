@@ -34,14 +34,14 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
 )
 
 from chat_import import ImportIssue, import_group
-from editor import production, provider, quick, scene3d
-from editor.clan import ClanTracker
+from editor import continuation, production, provider, quick, scene3d, world3d
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
 from editor.jobs import Job, RequestQueue
@@ -93,6 +93,7 @@ VISION_MODEL = os.getenv("VISION_MODEL")  # модель для картинок
 ART_MODEL = os.getenv("ART_MODEL")
 ART_SELECTION = ContextVar("art_selection", default=None)
 ART_MAX_TOKENS = int(os.getenv("ART_MAX_TOKENS") or 16384)
+CODE_MAX_TOKENS = int(os.getenv("CODE_MAX_TOKENS") or 16384)
 ART_ROUNDS = int(os.getenv("ART_ROUNDS") or 0)  # сколько раз посмотреть и поправить, 0 = не смотреть
 TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
 
@@ -184,6 +185,7 @@ HELP = (
     "/members — участники группы, /members 2 — следующая страница\n"
     "/history — настройки хранения для администраторов\n"
     "/presets — стили, форматы и примеры монтажа\n"
+    "Для исходника напиши «напиши код», для ролика — «сделай 3D-видео на 1 минуту».\n"
     "/progress — ход работы и очередь в этой теме\n"
     "/stop — остановить текущую задачу, /stop queue — убрать ожидающие, /stop all — отменить всё в этой теме\n"
     "/забудь — удалить твои сообщения из памяти бота\n"
@@ -1121,8 +1123,11 @@ def reply_delta(choice):
         raise ValueError("Неверный формат сообщения")
     if choice.get("finish_reason") == "content_filter" or delta.get("refusal"):
         raise ApiError("Фильтр модели отклонил запрос.")
-    if choice.get("finish_reason") in ("error", "failed") or choice.get("error"):
-        raise provider.failure(choice.get("error") or choice.get("finish_reason"))
+    if choice.get("finish_reason") in ("error", "failed", "incomplete") or choice.get("error"):
+        error = provider.failure(choice.get("error") or choice.get("finish_reason"))
+        if error.status in provider.TRANSIENT:
+            error.partial = visible_text(delta.get("content", choice.get("text")))
+        raise error
     return {**delta, "content": visible_text(delta.get("content", choice.get("text")))}
 
 
@@ -1145,10 +1150,13 @@ async def read_reply(resp, *, scene_parts=None) -> dict:
         if body.get("error"):
             raise provider.failure(body["error"])
         choice = (body.get("choices") or [{}])[0]
+        if body.get("status") == "incomplete" and not choice.get("finish_reason"):
+            choice = {**choice, "finish_reason": "incomplete"}
         result = reply_delta(choice)
-        if scene_parts is not None and choice.get("finish_reason") in ("length", "max_tokens"):
-            scene_parts.append(result["content"])
-            raise ApiError("Модель достигла предела токенов ответа.", 502)
+        if choice.get("finish_reason") in continuation.TRUNCATED:
+            if scene_parts is not None:
+                scene_parts.append(result["content"])
+            raise continuation.OutputLimit("Модель достигла предела токенов ответа.", 502)
         return result
     parts, finished = scene_parts if scene_parts is not None else [], False
     functions = {}
@@ -1176,8 +1184,8 @@ async def read_reply(resp, *, scene_parts=None) -> dict:
             if choice.get("message") and not choice.get("delta") and delta["content"]:
                 parts.clear()
             parts.append(delta["content"])
-            if scene_parts is not None and choice.get("finish_reason") in ("length", "max_tokens"):
-                raise ApiError("Модель достигла предела токенов ответа.", 502)
+            if choice.get("finish_reason") in continuation.TRUNCATED:
+                raise continuation.OutputLimit("Модель достигла предела токенов ответа.", 502)
             for call in delta.get("tool_calls") or []:
                 fn = functions.setdefault(call.get("index", 0), {"name": "", "arguments": ""})
                 for k in fn:
@@ -1197,16 +1205,23 @@ async def retry_notice(stage):
 
 
 async def complete(
-    messages, deep=False, tools=None, art=False, *, selected=None, plain_art=False, creative=False
+    messages, deep=False, tools=None, art=False, *, selected=None, plain_art=False, creative=False, source=False
 ):
     # Retry a failed inference only. Telegram delivery and tool execution stay outside this loop.
     for attempt in range(2):
         try:
             return await complete_once(
-                messages, deep, tools, art, selected=selected, plain_art=plain_art, creative=creative
+                messages,
+                deep,
+                tools,
+                art,
+                selected=selected,
+                plain_art=plain_art,
+                creative=creative,
+                source=source,
             )
         except ApiError as exc:
-            if art or attempt or exc.status not in provider.TRANSIENT:
+            if art or source or attempt or exc.status not in provider.TRANSIENT:
                 raise
             await retry_notice("Связь с моделью прервалась · повторяю запрос 2/2")
 
@@ -1220,6 +1235,7 @@ async def complete_once(
     selected: str | None = None,
     plain_art: bool = False,
     creative: bool = False,
+    source: bool = False,
 ) -> dict:
     has_media = any(isinstance(m["content"], list) for m in messages)
     try:
@@ -1237,8 +1253,8 @@ async def complete_once(
                     tries = production.production_payloads(
                         plain,
                         tools,
-                        art and not plain_art and provider.stream_allowed(url, model),
-                        ART_MAX_TOKENS if art else None,
+                        (art or source) and not plain_art and provider.stream_allowed(url, model),
+                        ART_MAX_TOKENS if art else CODE_MAX_TOKENS if source else None,
                     )
                 else:
                     full = {**plain, "temperature": TEMPERATURE, "reasoning_effort": "high" if deep else "low"}
@@ -1258,18 +1274,22 @@ async def complete_once(
                     ) as resp:
                         status = resp.status
                         if status == 200:
-                            fragments = [] if art else None
+                            fragments = [] if art or source else None
                             try:
                                 reply = await read_reply(resp, scene_parts=fragments)
                             except ApiError as exc:
                                 log.warning(
                                     "Model %s HTTP 200 stream=%s: %s", model, bool(payload.get("stream")), exc
                                 )
-                                if payload.get("stream") and exc.status in provider.TRANSIENT:
+                                if (
+                                    payload.get("stream")
+                                    and exc.status in provider.TRANSIENT
+                                    and not isinstance(exc, continuation.OutputLimit)
+                                ):
                                     provider.pause_stream(url, model)
                                 error = ApiError(f"{model} · {exc}", exc.status)
-                                if fragments and exc.status in provider.TRANSIENT:
-                                    error.partial = "".join(fragments)
+                                if fragments is not None and exc.status in provider.TRANSIENT:
+                                    error.partial = "".join(fragments) + getattr(exc, "partial", "")
                                 raise error from exc
                             except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError) as exc:
                                 if payload.get("stream"):
@@ -1289,11 +1309,16 @@ async def complete_once(
                             cause = provider.failure(detail, status)
                             log.warning("Model %s HTTP %s: %s", model, status, cause)
                             cause = type(cause)(f"{model} · HTTP {status} · {cause}", cause.status)
-                            if art and status in (400, 402, 422) and not reduced:
-                                cap = provider.output_limit(detail, payload.get("max_tokens"))
+                            if (art or source) and status in (400, 402, 422) and not reduced:
+                                key_limit = (
+                                    "max_completion_tokens"
+                                    if "max_completion_tokens" in payload
+                                    else "max_tokens"
+                                )
+                                cap = provider.output_limit(detail, payload.get(key_limit))
                                 if cap and cause.status not in (401, 403, 429):
                                     reduced = True
-                                    pending = [{**payload, "max_tokens": cap}]
+                                    pending = [{**payload, key_limit: cap}]
                                     await retry_notice(f"API ограничил ответ · повторяю с {cap} токенами")
                                     continue
                             if status in (400, 422) and (
@@ -1309,6 +1334,14 @@ async def complete_once(
                                 if re.search(r"content_filter|moderation|safety policy", detail):
                                     raise ApiError("Фильтр модели отклонил запрос.", status)
                                 if "reasoning_effort" not in detail:
+                                    if "max_tokens" in detail and "max_tokens" in payload:
+                                        alt = dict(payload)
+                                        cap = alt.pop("max_tokens")
+                                        if "max_completion_tokens" in detail:
+                                            alt["max_completion_tokens"] = cap
+                                        pending.insert(0, alt)
+                                    elif "stream" in detail and "stream" in payload:
+                                        pending.insert(0, {k: v for k, v in payload.items() if k != "stream"})
                                     skip.update(
                                         k
                                         for k in ("tools", "stream", "max_tokens")
@@ -1544,6 +1577,10 @@ EXTENSIONS = {
     "php": "php",
     "sql": "sql",
     "lua": "lua",
+    "luau": "luau",
+    "ts": "ts",
+    "tsx": "tsx",
+    "jsx": "jsx",
     "go": "go",
     "rust": "rs",
     "yaml": "yml",
@@ -1563,7 +1600,8 @@ def answer_files(text: str) -> tuple[str, list[tuple[str, str]]]:
     if len(files) > 5:
         return "", [("answer.txt", text)]
     rest = CODE_BLOCK.sub(lambda m: "" if is_big(m[2]) else m[0], text) if files else text
-    rest = re.sub(r"\n{3,}", "\n\n", rest).strip()
+    if files:
+        rest = re.sub(r"\n{3,}", "\n\n", rest).strip()
     if len(rest) > LONG_TEXT:
         files.append(("answer.txt", rest))
         rest = ""
@@ -1616,7 +1654,7 @@ def scene_fragment(raw):
     text = re.sub(r"<think>.*?(?:</think>|$)", "", raw, flags=re.S)
     text = re.sub(r"^\s*```(?:xml|svg|json)?\s*", "", text, flags=re.I).lstrip()
     text = re.sub(r"\s*```\s*$", "", text)
-    if not text or len(text) > 60000 or "<tool_call>" in text:
+    if not text or len(text) > (160000 if text.startswith("{") else 60000) or "<tool_call>" in text:
         return "", False
     if re.match(r"<svg\b", text, re.I):
         try:
@@ -1654,60 +1692,72 @@ async def art_once(
             ]
         messages += [{"role": "assistant", "content": previous}, {"role": "user", "content": content}]
     prefix = ""
-    reason = "Пустой ответ."
-    try:
-        text = clean((await complete(messages, art=True)).get("content"))
-    except ApiError as exc:
-        if exc.status not in provider.TRANSIENT:
-            raise
-        reason = str(exc)
-        prefix, ready = scene_fragment(getattr(exc, "partial", ""))
-        if ready:
-            return prefix
-        if optional:
-            raise
-        text = ""
-    if not text and not optional:
-        retry = [dict(messages[0]), *messages[1:]]
+    reasons = []
+    for part_index in range(1 if optional else continuation.MAX_PARTS):
+        retry = messages
         if prefix:
-            await retry_notice(f"Получил {len(prefix)} символов сцены · запрашиваю продолжение 2/2")
-            retry += [
-                {"role": "assistant", "content": prefix},
-                {
-                    "role": "user",
-                    "content": "Продолжи код точно со следующего символа. Верни только недостающий конец до закрытия документа, без повторов и Markdown.",
-                },
-            ]
-        else:
+            await retry_notice(
+                f"Продолжаю сцену · часть {part_index + 1}/{continuation.MAX_PARTS} · {len(prefix)} символов"
+            )
+            retry = continuation.resume(messages, prefix, scene=True)
+        elif part_index:
             await retry_notice("Не получил сцену целиком · повторяю без потока 2/2")
+            retry = [dict(messages[0]), *messages[1:]]
             retry[0]["content"] += (
                 "\nВыдай компактный, но полностью законченный результат в исходном формате. "
                 "Сохрани главного героя, действие, длительность и движение камеры. "
                 "Упрости второстепенные детали, если нужно. Без пояснений."
             )
         try:
-            tail = (await complete(retry, art=True, plain_art=True)).get("content") or ""
+            response = await complete(retry, art=True, plain_art=bool(part_index and not prefix))
+            tail = continuation.visible(response.get("content"))
+            failed = False
         except ApiError as exc:
             if exc.status not in provider.TRANSIENT:
                 raise
-            tail = getattr(exc, "partial", "")
-            if not scene_fragment(prefix + tail)[1]:
-                raise ApiError(
-                    f"После двух попыток сцена не готова. 1/2 — {reason} 2/2 — {exc}", exc.status
-                ) from exc
-        text = clean(tail)
-        if prefix and text:
-            whole, ready = scene_fragment(tail)
-            if ready:
-                return whole
+            tail = continuation.visible(getattr(exc, "partial", ""))
+            reasons.append(str(exc))
+            failed = True
+            if optional and not scene_fragment(tail)[1]:
+                raise
+        piece, ready = scene_fragment(tail)
+        if ready and (
+            not prefix
+            or piece.startswith("<svg")
+            or (
+                piece.startswith("{")
+                and prefix.startswith("{")
+                and ('"objects"' in piece or '"layers"' in piece)
+            )
+        ):
+            return piece
+        if not prefix and not failed and tail.strip() and not piece:
+            return clean(tail)
+        if prefix:
+            # Test the exact concatenation first. Repeated geometry can be intentional.
             joined, ready = scene_fragment(prefix + tail)
-            if not ready:
-                raise ApiError(f"Не удалось соединить части сцены. 1/2 — {reason} 2/2 — неполный код.", 502)
-            return joined
-    if not text:
-        model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
-        raise ApiError(f"Не получил код сцены от {model}. Проверь модель для генерации в /adx_model.")
-    return text
+            if ready:
+                return joined
+            piece, ready = scene_fragment(continuation.join(prefix, tail))
+            if ready:
+                return piece
+        if piece and piece != prefix:
+            prefix = piece
+            continue
+        if part_index or optional:
+            break
+    if len(reasons) >= 2 and not prefix:
+        raise ApiError(f"После двух попыток сцена не готова. 1/2 — {reasons[0]} 2/2 — {reasons[-1]}", 502)
+    if prefix:
+        detail = reasons[-1] if reasons else "Нет конца документа."
+        raise ApiError(
+            f"Код сцены не завершён. Попыток — {part_index + 1}, получено {len(prefix)} символов. {detail}",
+            502,
+        )
+    model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
+    raise ApiError(
+        f"Не получил код сцены от {model}. " + (reasons[-1] if reasons else "Модель не вернула текст."), 502
+    )
 
 
 ART_STYLES = {
@@ -2248,32 +2298,6 @@ async def may_change_model(chat, user, bot):
     except TelegramAPIError:
         return False
     return member.status in ("creator", "administrator")
-
-
-clans = ClanTracker(db)
-
-
-@dp.message(Command("checkcb"))
-async def checkcb(message: Message, bot: Bot):
-    chat = message.chat.id
-    topic = topic_of(message)
-    off = (message.text or "").split()[1:] == ["off"]
-    if message.chat.type != "supergroup":
-        return await message.reply("Открой тему «Клан Батл» в группе и отправь /checkcb.")
-    if not clans.get(chat) or off:
-        if not topic or not await may_change_model(message.chat, message.from_user, bot):
-            return await message.reply(
-                "Для настройки администратор должен отправить /checkcb в теме «Клан Батл»."
-            )
-    try:
-        await clans.check(bot, chat, topic, off)
-    except TelegramAPIError:
-        return await message.reply("Не могу обновить тему КБ. Проверь доступ бота и открыта ли тема.")
-    except Exception as exc:
-        log.warning("B1ZE check failed (%s)", type(exc).__name__)
-        return await message.reply("Нет полных данных PS99. Проверю снова через 30 минут.")
-    if off:
-        await message.reply("Проверки КБ отключены.")
 
 
 @dp.message(Command("adx_model"))
@@ -3174,7 +3198,7 @@ TOOLS = [
     ),
     tool(
         "animate",
-        "Создай с нуля анимацию SVG на 1–15 секунд. Опиши события, камеру, стиль и движение.",
+        "Создай с нуля анимацию SVG на 1–15 секунд или видео 3D на 1–300 секунд. Опиши события, камеру, стиль и движение.",
         description=STR,
         format=FORMAT,
         duration=NUM,
@@ -3538,8 +3562,7 @@ async def studio_render(message, bot, project, request, command, job):
         if command == "range" and plan.get("output") == "png":
             raise ApiError("Для отрезка нужен видеопроект.")
         if result is None:
-            async with asyncio.timeout(75 if opts["preview"] else 510):
-                result = await job.run("render", files, folder, plan=plan, meta=meta, options=opts)
+            result = await job.run("render", files, folder, plan=plan, meta=meta, options=opts)
         job.status = "Отправляю результат"
         await deliver(
             message, result["path"], opts["preview"], director.notes + result["warnings"], command == "original"
@@ -3736,14 +3759,16 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     key = user_key(message)
     group = message.chat.type != "private"
     selected = ART_SELECTION.get() if ACTIVE_JOB.get() else reply_model(message.chat.id)
-    simple_edit = SIMPLE_EDIT.fullmatch(request.strip())
-    montage = bool(simple_edit or MUST_EDIT.search(request))
+    source = production.source_request(request)
+    simple_edit = None if source else SIMPLE_EDIT.fullmatch(request.strip())
+    montage = not source and bool(simple_edit or MUST_EDIT.search(request))
     kind = "normal"
     if group and (media_of(message) or media_of(reply)) and MEMBER_REQUEST.fullmatch(request.strip()):
         kind = "members"
     elif (
         group
         and not montage
+        and not source
         and not production.creative(request)
         and not media_of(message)
         and not media_of(reply)
@@ -3762,7 +3787,11 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         )
         return
     items = media_of(message) + media_of(reply)
-    if not items and (montage or WANTS.search(request) or re.search(r"фот|эти|это видео", request, re.I)):
+    if (
+        not source
+        and not items
+        and (montage or WANTS.search(request) or re.search(r"фот|эти|это видео", request, re.I))
+    ):
         current = ACTIVE_JOB.get()
         fresh_items = sorted(
             current.sources if current else [m for t, m in recent_media.get(key, []) if time.time() - t < 900],
@@ -3792,7 +3821,9 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     native = any(f[0] == "video" for f in files) and await supports_video(folder)
 
     context = reply_chain(message)
-    if group and not files and GAME.search(request):
+    if source:
+        prompt = build(request, context)
+    elif group and not files and GAME.search(request):
         prompt = build(request, context) + game_block(message)
     else:
         prompt = build(request, context) + (
@@ -3805,6 +3836,15 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         parts, notes = await look(files, folder, use_native)
         text = prompt + (f"\n\nПрислано файлов: {len(files)}.\n{notes}" if files else "")
         content = [{"type": "text", "text": text}, *parts] if parts else text
+        if source:
+            messages = [
+                {"role": "system", "content": continuation.CODE_PROMPT},
+                *dialog.get(key, []),
+                {"role": "user", "content": content},
+            ]
+            generate = partial(complete, deep=deep, selected=selected, creative=True, source=True)
+            code, reason = await continuation.source(messages, generate, retry_notice)
+            return {"content": code, "incomplete": reason}
         return await complete(
             [{"role": "system", "content": SYSTEM}, *dialog.get(key, []), {"role": "user", "content": content}],
             deep,
@@ -3820,6 +3860,8 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
     try:
         answer = await think(native)
     except ApiError as e:
+        if source:
+            raise
         if native:
             try:
                 answer = await think(False)
@@ -3831,6 +3873,17 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
             answer = {}  # модель не видит картинки, но монтировать всё равно можно
         else:
             raise
+    if source:
+        said = answer["content"]
+        if answer.get("incomplete"):
+            await message.reply_document(
+                BufferedInputFile(said.encode(), "partial.txt"),
+                caption="⚠️ Код не завершён. Сохранил полученную часть. " + answer["incomplete"][:250],
+            )
+        else:
+            await send(message, said)
+            remember_answer(key, request, said)
+        return
     calls = tool_calls(answer)
     if not calls and montage and not clean(answer.get("content")):
         calls = [("make_edit", local_edit(request, files))]
@@ -3876,13 +3929,20 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
     seconds = quick.duration(request) if kind != "png" else 1
     is3d = kind != "png" and bool(scene3d.REQUEST.search(request))
     if is3d:
+        if not 1 <= seconds <= world3d.MAX_MOVIE_SECONDS:
+            raise ApiError(f"Укажи длительность 3D-видео от 1 до {world3d.MAX_MOVIE_SECONDS} секунд.")
         system = scene3d.PROMPT + f" Формат {fmt}, длительность {seconds} с."
+        if seconds > 15:
+            system += scene3d.LONG_GUIDE
         demo = scene3d.demo(request)
         preset = scene3d.plan(demo, kind, fmt, seconds) if demo else None
     else:
         preset = None
     editing = (
-        kind == "video" and production.post_requested(request) and not production.separate_outputs(request)
+        kind == "video"
+        and seconds <= 90
+        and production.post_requested(request)
+        and not production.separate_outputs(request)
     )
     if editing:
         system += " Второй агент смонтирует твой ролик. Создай весь исходный видеоряд с нужным действием. Не встраивай титры, монтажные фильтры и переходы."
@@ -3901,13 +3961,15 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                 if editing and not attempt:
                     job.status += " · монтажёр готовит план"
                 answer = await art_once(
-                    system, request[:3000], previous, feedback, images, optional=best is not None
+                    system, request[:8000], previous, feedback, images, optional=best is not None
                 )
                 if best and answer.strip().upper() == "OK":
                     break
-                previous, images = answer[:60000], None
+                previous, images = answer[: 160000 if is3d else 60000], None
                 if is3d:
-                    scene = parse_json(answer)
+                    scene = json.loads(answer)
+                    if not isinstance(scene, dict):
+                        raise ValueError("Нужен JSON-объект world3d")
                     plan = scene3d.plan(scene.get("world3d", scene), kind, fmt, seconds)
                 else:
                     plan = quick.unpack(answer, request, kind, fmt)
@@ -3930,6 +3992,15 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                 and sum("expr" in o or "keys" in o for o in plan["layers"]) < 2
             ):
                 concerns.append("Двигается один слой. Анимируй отдельные части героя и окружение.")
+            if is3d and seconds > 30 and not preset:
+                world = plan["layers"][0]["world3d"]
+                keys = max(
+                    len(world.get("cameraKeys", [])), *(len(obj.get("motion", [])) for obj in world["objects"])
+                )
+                if keys < min(16, math.ceil(seconds / 12)):
+                    concerns.append(
+                        "Для длинного ролика добавь этапы действия в motion и cameraKeys на всей шкале времени. Не растягивай одну позу."
+                    )
             if best is None or len(concerns) <= best[0]:
                 best = (len(concerns), plan)
             if preset or attempt or not (VISION_MODEL or concerns):
@@ -3958,7 +4029,7 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
             log.warning("Проверка сцены, попытка %s: %s", attempt + 1, type(exc).__name__)
             if best is not None:
                 break
-            feedback = f"Исправь ошибку рендера «{last_error}». Верни полный {source_format} до 3100 токенов."
+            feedback = f"Исправь ошибку рендера «{last_error}». Верни полный {source_format}, сохрани сюжет и длительность."
     if best is None:
         if last_error:
             raise ApiError("Сцена не прошла проверку. " + last_error)
@@ -4019,7 +4090,15 @@ async def quick_send(message, request, kind, folder, job, *, force_photo=False):
                 BufferedInputFile(picture, "image.png" if TOOKEN_IMAGE_MODEL else "image.jpg")
             )
             return
-    if kind == "video" and production.post_requested(request):
+    if (
+        kind == "video"
+        and scene3d.REQUEST.search(request)
+        and quick.duration(request) > 90
+        and production.post_requested(request)
+    ):
+        plan, result = await quick_render(job, request, kind, folder)
+        result["caption"] = "Исходный ролик. Дополнительный монтаж доступен для видео до 90 секунд."
+    elif kind == "video" and production.post_requested(request):
         plan, result = await produce_clip(job, request, folder)
     else:
         plan, result = await quick_render(job, request, kind, folder)
@@ -4032,9 +4111,12 @@ async def quick_send(message, request, kind, folder, job, *, force_photo=False):
         else:
             await message.reply_photo(data)
     else:
-        data = BufferedInputFile.from_file(
-            result["path"], filename="clip." + ("gif" if kind == "gif" else "mp4")
-        )
+        if kind == "video" and plan.get("duration", 0) > 15:
+            data = FSInputFile(result["path"], filename="clip.mp4")
+        else:
+            data = BufferedInputFile.from_file(
+                result["path"], filename="clip." + ("gif" if kind == "gif" else "mp4")
+            )
         if kind == "gif":
             await message.reply_animation(data)
         else:
@@ -4485,13 +4567,10 @@ async def main():
     bot = Bot(token)
     bot.session.middleware.register(FloodControl())
     await bot.delete_webhook(drop_pending_updates=False)
-    clan_task = asyncio.create_task(clans.run(bot))
     timer = asyncio.create_task(stop_later()) if RUN_SECONDS else None
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
-        clan_task.cancel()
-        await asyncio.gather(clan_task, return_exceptions=True)
         if timer:
             timer.cancel()
 

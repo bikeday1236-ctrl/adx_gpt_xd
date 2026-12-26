@@ -19,11 +19,16 @@ STILL = re.compile(
 LENGTH = re.compile(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(?:с(?:ек\w*)?|s(?:ec\w*)?)\b", re.I)
 
 
+MINUTES = re.compile(
+    r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(?:мин(?:ут[аыу]?)?|хв(?:илин[аиу]?)?|min(?:utes?|s)?)(?![a-zа-я])", re.I
+)
+
+
 def intent(request):
     if scene3d.DEMO.fullmatch(request.strip()):
-        return "video" if 1 <= duration(request) <= 15 else None
+        return "video"
     # An edit of an existing attachment is not a request to generate a new clip.
-    if production.separate_outputs(request):
+    if production.separate_outputs(request) or production.source_request(request):
         return None
     match = MOVIE.search(request)
     new_movie = bool(
@@ -47,12 +52,9 @@ def intent(request):
     if not new_movie and re.search(r"монтаж|\b(?:[эе]дит|edit)\b|обрежь|субтитр\w*", request, re.I):
         return None
     if match:
-        length = LENGTH.search(request)
-        if (
-            length
-            and not 1 <= float(length[1].replace(",", ".")) <= 15
-            or re.search(r"\d\s*(мин|minute)", request, re.I)
-        ):
+        if scene3d.REQUEST.search(request) and not re.search(r"\b(гиф|gif)\b", request, re.I):
+            return "video"
+        if not 1 <= duration(request) <= 15:
             return None
         return "gif" if re.search(r"\b(гиф|gif)\b", request, re.I) else "video"
     return "png" if STILL.search(request) else None
@@ -80,8 +82,23 @@ data-dx и data-dy задают полный сдвиг за ролик, data-tu
 
 
 def duration(request):
+    timestamp = re.search(r"(?<![\d:])(?!9:16\b)(0?[0-9]):([0-5]\d)(?![\d:])", request)
+    if timestamp:
+        return int(timestamp[1]) * 60 + int(timestamp[2])
+    request = re.sub(r"\b(?:одну|одна)\s+минут[уа]\b", "1 мин", request, flags=re.I)
+    minutes = MINUTES.search(request)
+    if minutes:
+        rest = request[minutes.end() :]
+        seconds = LENGTH.match(re.sub(r"^[ .,]*(?:и\s+)?", "", rest, flags=re.I))
+        return 60 * float(minutes[1].replace(",", ".")) + (
+            float(seconds[1].replace(",", ".")) if seconds else 0
+        )
     length = LENGTH.search(request)
-    return float(length[1].replace(",", ".")) if length else 4
+    if length:
+        return float(length[1].replace(",", "."))
+    if re.search(r"\b(?:на |одну )?минут[уа]\b", request, re.I):
+        return 60
+    return 4
 
 
 def unpack(answer, request, kind, fmt):

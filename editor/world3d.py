@@ -12,6 +12,24 @@ LIGHT = np.array([-0.48, 0.80, 0.36])
 NEAR = 0.08
 
 
+MAX_MOVIE_SECONDS = 300
+
+
+def standalone(plan):
+    layers = plan.get("layers")
+    return (
+        plan.get("output", "video") == "video"
+        and isinstance(layers, list)
+        and len(layers) == 1
+        and isinstance(layers[0], dict)
+        and "world3d" in layers[0]
+        and not plan.get("audio")
+        and not plan.get("scenes")
+        and not plan.get("effects")
+        and not layers[0].get("effects")
+    )
+
+
 def validate(scene):
     def check(ok, reason):
         if not ok:
@@ -30,8 +48,20 @@ def validate(scene):
     for k in ("sky", "horizon", "ground"):
         if k in scene and not (k == "ground" and scene[k] is None):
             color(scene[k])
+
+    def timed(values, width):
+        check(isinstance(values, list) and 2 <= len(values) <= 32, "нужно 2–32 ключа движения")
+        prev = -1
+        for row in values:
+            vector(row, width)
+            check(0 <= row[0] <= 1 and row[0] > prev, "время ключей должно расти от 0 до 1")
+            prev = row[0]
+
     path = scene.get("camera", DEFAULT_CAMERA)
     check(isinstance(path, list) and 1 <= len(path) <= 8, "нужно 1–8 точек камеры")
+    if "cameraKeys" in scene:
+        timed(scene["cameraKeys"], 8)
+        path = [r[1:] for r in scene["cameraKeys"]]
     for point in path:
         vector(point, 7)
         check(
@@ -52,6 +82,8 @@ def validate(scene):
             name = obj["id"]
             check(isinstance(name, str) and 0 < len(name) <= 48 and name not in ids, "нужен уникальный id")
             ids.add(name)
+        if "motion" in obj:
+            timed(obj["motion"], 7)
         for k in ("pos", "to", "rot", "spin", "size"):
             if k in obj:
                 vector(obj[k])
@@ -63,9 +95,25 @@ def rgb(s):
     return np.array(list(bytes.fromhex(s[1:])), dtype="f")
 
 
+def interpolate(keys, p):
+    """Ease between timed poses using the full movie clock, including across render batches."""
+    if p <= keys[0][0]:
+        return np.array(keys[0][1:], dtype=float)
+    for a, b in zip(keys, keys[1:]):
+        if p <= b[0]:
+            u = (p - a[0]) / (b[0] - a[0])
+            u = u * u * (3 - 2 * u)
+            return np.array(a[1:]) * (1 - u) + np.array(b[1:]) * u
+    return np.array(keys[-1][1:], dtype=float)
+
+
 def camera_at(scene, p):
     # de Casteljau with eased time: no jerks at control points, no yaw wrap at 360°.
-    path = np.array(scene.get("camera", DEFAULT_CAMERA), dtype=float)
+    path = (
+        np.array([interpolate(scene["cameraKeys"], p)])
+        if "cameraKeys" in scene
+        else np.array(scene.get("camera", DEFAULT_CAMERA), dtype=float)
+    )
     u = p * p * (3 - 2 * p)
     while len(path) > 1:
         path = path[:-1] * (1 - u) + path[1:] * u
@@ -154,7 +202,11 @@ def frame(scene, width, height, p, *, on_empty=None):
     for obj in scene["objects"]:
         start = np.array(obj.get("pos", [0, 0.5, 0]))
         pos = start + (np.array(obj.get("to", start)) - start) * p
-        r = rotate(np.array(obj.get("rot", [0, 0, 0])) + np.array(obj.get("spin", [0, 0, 0])) * p)
+        angles = np.array(obj.get("rot", [0, 0, 0]))
+        if "motion" in obj:
+            pose = interpolate(obj["motion"], p)
+            pos, angles = pose[:3], pose[3:]
+        r = rotate(angles + np.array(obj.get("spin", [0, 0, 0])) * p)
         if "parent" in obj:
             origin, parent = parents[obj["parent"]]
             pos, r = origin + parent @ pos, parent @ r

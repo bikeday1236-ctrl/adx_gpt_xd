@@ -34,14 +34,24 @@ class Job:
             self.task.cancel()
 
     async def run(self, op, files, folder, **kwargs):
-        self.status = "Ожидание свободного обработчика"
+        if op == "render":
+            from . import batches
+
+            if batches.needed(kwargs["plan"], kwargs["options"]):
+                return await batches.movie(self, files, folder, **kwargs)
+        return await self._run(op, files, folder, **kwargs)
+
+    async def _run(self, op, files, folder, window=None, **kwargs):
+        if not window:
+            self.status = "Ожидание свободного обработчика"
         async with media_lock:
-            self.status = {
-                "render": "Проверяю кадры" if kwargs.get("options", {}).get("times") else "Рендер",
-                "inspect": "Чтение файлов",
-                "analyze": "Анализ звука и движения",
-                "frames": "Просмотр исходника",
-            }[op]
+            if not window:
+                self.status = {
+                    "render": "Проверяю кадры" if kwargs.get("options", {}).get("times") else "Рендер",
+                    "inspect": "Чтение файлов",
+                    "analyze": "Анализ звука и движения",
+                    "frames": "Просмотр исходника",
+                }[op]
             payload = dict(
                 op=op,
                 files=[(k, os.path.abspath(path), None) for k, path, _ in files],
@@ -93,7 +103,11 @@ class Job:
                         except ValueError:
                             continue
                         if "progress" in msg:
-                            self.status = f"Рендер · {msg['progress']}%"
+                            percent = msg["progress"]
+                            if window:
+                                start, stop, total = window
+                                percent = round((94 * start + percent * (stop - start)) / total)
+                            self.status = f"Рендер · {percent}%"
                         if "error" in msg:
                             raise ApiError(msg["error"])
                         if "result" in msg:

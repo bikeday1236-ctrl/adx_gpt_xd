@@ -156,6 +156,7 @@ def normalize(plan, assets=(), draft=False):
     if p.get("camera"):
         check_keys(p["camera"])
     require(isinstance(p.get("scenes", {}), dict) and len(p.get("scenes", {})) <= 12, "До 12 сцен")
+    movie_limit = world3d.MAX_MOVIE_SECONDS if world3d.standalone(p) else 90
     ids = set()
 
     def reg(o, prefix):
@@ -262,10 +263,10 @@ def normalize(plan, assets=(), draft=False):
             end = seconds(o.get("end"), default)
             if length:
                 end = min(end, length)
-            require(a < end <= 90, "Проверь границы слоя " + o["id"])
+            require(a < end <= movie_limit, "Проверь границы слоя " + o["id"])
             o["end"] = end
             d = o.get("span", end - a + o.get("phase", 0))
-            require(0 < d <= 90.00001 and d + 1e-6 >= end - a + o.get("phase", 0), "Проверь span")
+            require(0 < d <= movie_limit + 0.00001 and d + 1e-6 >= end - a + o.get("phase", 0), "Проверь span")
             require(o.get("blend", "normal") in BLENDS, "Неизвестное смешивание")
             require(o.get("transition", "fade") in TRANSITIONS, "Неизвестный переход")
             if o.get("transition") == "shader":
@@ -288,7 +289,7 @@ def normalize(plan, assets=(), draft=False):
                 prev = k["t"]
             fxlist(o, d)
         root["duration"] = length or max((i["end"] for i in layers + audio), default=3)
-        require(0.03 <= root["duration"] <= 90, "Длительность от 0.03 до 90 секунд")
+        require(0.03 <= root["duration"] <= movie_limit, f"Длительность от 0.03 до {movie_limit} секунд")
         fxlist(root, root["duration"])
         by_id = {i["id"]: i for i in layers}
         for layer in layers:

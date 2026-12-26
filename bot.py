@@ -1205,7 +1205,17 @@ async def retry_notice(stage):
 
 
 async def complete(
-    messages, deep=False, tools=None, art=False, *, selected=None, plain_art=False, creative=False, source=False
+    messages,
+    deep=False,
+    tools=None,
+    art=False,
+    *,
+    selected=None,
+    plain_art=False,
+    creative=False,
+    source=False,
+    expand=False,
+    retry_stream=False,
 ):
     # Retry a failed inference only. Telegram delivery and tool execution stay outside this loop.
     for attempt in range(2):
@@ -1219,6 +1229,8 @@ async def complete(
                 plain_art=plain_art,
                 creative=creative,
                 source=source,
+                expand=expand,
+                retry_stream=retry_stream,
             )
         except ApiError as exc:
             if art or source or attempt or exc.status not in provider.TRANSIENT:
@@ -1236,6 +1248,8 @@ async def complete_once(
     plain_art: bool = False,
     creative: bool = False,
     source: bool = False,
+    expand: bool = False,
+    retry_stream: bool = False,
 ) -> dict:
     has_media = any(isinstance(m["content"], list) for m in messages)
     try:
@@ -1250,11 +1264,17 @@ async def complete_once(
                     model = VISION_MODEL
                 plain = {"model": model, "messages": messages}
                 if art or creative:
+                    budget = ART_MAX_TOKENS if art else CODE_MAX_TOKENS if source else None
+                    # Honour explicit host limits. Only raise the default after an empty, length-limited reply.
+                    if expand and budget and not os.getenv("ART_MAX_TOKENS" if art else "CODE_MAX_TOKENS"):
+                        budget *= 2
                     tries = production.production_payloads(
                         plain,
                         tools,
-                        (art or source) and not plain_art and provider.stream_allowed(url, model),
-                        ART_MAX_TOKENS if art else CODE_MAX_TOKENS if source else None,
+                        (art or source)
+                        and not plain_art
+                        and (retry_stream or provider.stream_allowed(url, model)),
+                        budget,
                     )
                 else:
                     full = {**plain, "temperature": TEMPERATURE, "reasoning_effort": "high" if deep else "low"}
@@ -1287,9 +1307,15 @@ async def complete_once(
                                     and not isinstance(exc, continuation.OutputLimit)
                                 ):
                                     provider.pause_stream(url, model)
-                                error = ApiError(f"{model} · {exc}", exc.status)
+                                error = type(exc)(f"{model} · {exc}", exc.status)
                                 if fragments is not None and exc.status in provider.TRANSIENT:
                                     error.partial = "".join(fragments) + getattr(exc, "partial", "")
+                                    log.info(
+                                        "Ответ %s · сохранено символов %d · бюджет %s",
+                                        model,
+                                        len(error.partial),
+                                        payload.get("max_tokens", payload.get("max_completion_tokens", "auto")),
+                                    )
                                 raise error from exc
                             except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError) as exc:
                                 if payload.get("stream"):
@@ -1316,6 +1342,14 @@ async def complete_once(
                                     else "max_tokens"
                                 )
                                 cap = provider.output_limit(detail, payload.get(key_limit))
+                                if (
+                                    not cap
+                                    and expand
+                                    and status in (400, 422)
+                                    and isinstance(cause, provider.InputError)
+                                    and payload.get(key_limit, 0) > 16384
+                                ):
+                                    cap = 16384
                                 if cap and cause.status not in (401, 403, 429):
                                     reduced = True
                                     pending = [{**payload, key_limit: cap}]
@@ -1693,6 +1727,7 @@ async def art_once(
         messages += [{"role": "assistant", "content": previous}, {"role": "user", "content": content}]
     prefix = ""
     reasons = []
+    expand = False
     for part_index in range(1 if optional else continuation.MAX_PARTS):
         retry = messages
         if prefix:
@@ -1701,7 +1736,11 @@ async def art_once(
             )
             retry = continuation.resume(messages, prefix, scene=True)
         elif part_index:
-            await retry_notice("Не получил сцену целиком · повторяю без потока 2/2")
+            await retry_notice(
+                "Модель исчерпала токены · запрашиваю короткую сцену"
+                if expand
+                else "Не получил сцену целиком · повторяю без потока 2/2"
+            )
             retry = [dict(messages[0]), *messages[1:]]
             retry[0]["content"] += (
                 "\nВыдай компактный, но полностью законченный результат в исходном формате. "
@@ -1709,13 +1748,17 @@ async def art_once(
                 "Упрости второстепенные детали, если нужно. Без пояснений."
             )
         try:
-            response = await complete(retry, art=True, plain_art=bool(part_index and not prefix))
+            response = await complete(
+                retry, art=True, plain_art=bool(part_index and not prefix and not expand), expand=expand
+            )
+            expand = False
             tail = continuation.visible(response.get("content"))
             failed = False
         except ApiError as exc:
             if exc.status not in provider.TRANSIENT:
                 raise
             tail = continuation.visible(getattr(exc, "partial", ""))
+            expand = isinstance(exc, continuation.OutputLimit) and not tail.strip()
             reasons.append(str(exc))
             failed = True
             if optional and not scene_fragment(tail)[1]:
@@ -3837,13 +3880,17 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
         text = prompt + (f"\n\nПрислано файлов: {len(files)}.\n{notes}" if files else "")
         content = [{"type": "text", "text": text}, *parts] if parts else text
         if source:
+            website = production.html_request(request)
             messages = [
-                {"role": "system", "content": continuation.CODE_PROMPT},
+                {
+                    "role": "system",
+                    "content": continuation.HTML_PROMPT if website else continuation.CODE_PROMPT,
+                },
                 *dialog.get(key, []),
                 {"role": "user", "content": content},
             ]
             generate = partial(complete, deep=deep, selected=selected, creative=True, source=True)
-            code, reason = await continuation.source(messages, generate, retry_notice)
+            code, reason = await continuation.source(messages, generate, retry_notice, html=website)
             return {"content": code, "incomplete": reason}
         return await complete(
             [{"role": "system", "content": SYSTEM}, *dialog.get(key, []), {"role": "user", "content": content}],
@@ -3881,7 +3928,10 @@ async def agent(message: Message, request: str, bot: Bot, folder: str, deep: boo
                 caption="⚠️ Код не завершён. Сохранил полученную часть. " + answer["incomplete"][:250],
             )
         else:
-            await send(message, said)
+            if production.html_request(request) and (page := continuation.html_document(said)):
+                await message.reply_document(BufferedInputFile(page.encode(), "index.html"))
+            else:
+                await send(message, said)
             remember_answer(key, request, said)
         return
     calls = tool_calls(answer)
@@ -3924,6 +3974,29 @@ def remember_answer(key, request, said):
     ][-6:]
 
 
+async def compact_world(system, request):
+    """One small, independent call after the full scene and its retry failed upstream."""
+    await retry_notice("Сбой API · собираю 3D-сцену по частям")
+    await asyncio.sleep(2)
+    messages = [
+        {"role": "system", "content": system + scene3d.BASE_PASS},
+        {"role": "user", "content": request[:8000]},
+    ]
+    try:
+        response = await complete(messages, art=True, retry_stream=True)
+        raw = response.get("content") or ""
+    except ApiError as exc:
+        if exc.status not in provider.TRANSIENT:
+            raise
+        raw = getattr(exc, "partial", "")
+        if not scene_fragment(raw)[1]:
+            raise ApiError(f"Не удалось получить даже основу сцены. {exc}", exc.status) from exc
+    answer, ready = scene_fragment(raw)
+    if not ready:
+        raise ApiError("API не передал законченную основу 3D-сцены.", 502)
+    return answer
+
+
 async def quick_render(job, request, kind, folder, preview=False, fast=False):
     fmt, system = quick.prompt(request, kind)
     seconds = quick.duration(request) if kind != "png" else 1
@@ -3950,6 +4023,8 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
     best = None
     previous, feedback, images = None, "", None
     last_error = ""
+    staged = False
+    base_plan = None
     for attempt in range(1 if preset else 3):
         try:
             if preset:
@@ -3960,9 +4035,15 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                 )
                 if editing and not attempt:
                     job.status += " · монтажёр готовит план"
-                answer = await art_once(
-                    system, request[:8000], previous, feedback, images, optional=best is not None
-                )
+                try:
+                    answer = await art_once(
+                        system, request[:8000], previous, feedback, images, optional=best is not None
+                    )
+                except ApiError as exc:
+                    if attempt or not is3d or exc.status not in provider.TRANSIENT:
+                        raise
+                    staged = True
+                    answer = await compact_world(system, request)
                 if best and answer.strip().upper() == "OK":
                     break
                 previous, images = answer[: 160000 if is3d else 60000], None
@@ -3970,7 +4051,10 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                     scene = json.loads(answer)
                     if not isinstance(scene, dict):
                         raise ValueError("Нужен JSON-объект world3d")
-                    plan = scene3d.plan(scene.get("world3d", scene), kind, fmt, seconds)
+                    world = scene.get("world3d", scene)
+                    if staged and best:
+                        world = scene3d.add_details(best[1]["layers"][0]["world3d"], world)
+                    plan = scene3d.plan(world, kind, fmt, seconds)
                 else:
                     plan = quick.unpack(answer, request, kind, fmt)
             if fast:
@@ -4003,6 +4087,10 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
                     )
             if best is None or len(concerns) <= best[0]:
                 best = (len(concerns), plan)
+            if staged and not attempt:
+                base_plan = plan
+                feedback = scene3d.DETAIL_PASS
+                continue
             if preset or attempt or not (VISION_MODEL or concerns):
                 break
             feedback = " ".join(concerns)
@@ -4036,6 +4124,8 @@ async def quick_render(job, request, kind, folder, preview=False, fast=False):
         raise ApiError("Не удалось получить полную сцену.")
     plan = best[1]
     result = await job.run("render", [], folder, plan=plan, meta=[], options={"preview": preview})
+    if plan is base_plan:
+        result["caption"] = "Не удалось добавить детали. Отправляю проверенную базовую версию сцены."
     return plan, result
 
 

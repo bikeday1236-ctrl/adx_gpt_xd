@@ -23,6 +23,23 @@ LONG_GUIDE = """
 """
 
 
+BASE_PASS = """
+Сейчас первый этап. Выдай самостоятельный компактный world3d до 16 объектов. Сразу верни JSON. Нужны узнаваемые силуэты главных героев и предметов, их взаимодействие, движение и камера. Назначь id объектам, на которые будут крепиться части. Мелкие детали будут добавлены отдельно."""
+DETAIL_PASS = """Дополни уже готовую сцену. Верни только JSON {"objects":[...]} с НОВЫМИ деталями героя, предметов и окружения. До 24 новых объектов. Не повторяй существующие объекты и id. Крепи детали к существующим id через parent, используй локальные координаты. Не меняй движение и камеру."""
+
+
+def add_details(base, extra):
+    if (
+        not isinstance(extra, dict)
+        or not isinstance(extra.get("objects"), list)
+        or not 1 <= len(extra["objects"]) <= 24
+    ):
+        raise ValueError("Проверь дополнительные объекты сцены.")
+    scene = {**base, "objects": [*base["objects"], *extra["objects"]]}
+    validate(scene)
+    return scene
+
+
 def plan(scene, kind, fmt, seconds):
     validate(scene)
     return dict(

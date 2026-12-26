@@ -73,6 +73,87 @@ class LongOutputs(unittest.IsolatedAsyncioTestCase):
         post.side_effect = [make(b) for b in bodies]
         return post
 
+    async def test_html_photo_no_visible_tokens(self):
+        site_request = "зделай кодом хтмл сайт где будет моделтка етого чела очень проработаная можно пообглядывать повертеть"
+        self.assertTrue(production.source_request(site_request))
+        self.assertTrue(production.source_request("зделай кодом хтмл сайт с 3д моделью с фото"))
+        self.assertFalse(production.html_request("напиши на Python парсер HTML"))
+        msg = self.msg.model_copy(update={"photo": [SimpleNamespace(file_id="picture", file_size=200)]})
+        image = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}}
+        post = self.responses(
+            reply(None, "length"), reply("<!doctype html><html><body>", "length"), reply("Result</body></html>")
+        )
+        with (
+            patch.object(self.b, "look", AsyncMock(return_value=([image], "sample"))),
+            patch.dict(os.environ, {"CODE_MAX_TOKENS": ""}),
+        ):
+            await self.b.handle(msg, site_request, AsyncMock())
+        payloads = [c.kwargs["json"] for c in post.call_args_list]
+        self.assertEqual([p["max_tokens"] for p in payloads], [16384, 32768, 16384])
+        for p in payloads:
+            self.assertIn(image, p["messages"][1]["content"])
+            self.assertNotIn("tools", p)
+            self.assertNotIn("not-output", str(p))
+        self.assertNotEqual(payloads[0]["messages"][0], payloads[1]["messages"][0])
+        self.document.assert_awaited_once()
+        page = self.document.await_args.args[0]
+        self.assertEqual(page.filename, "index.html")
+        self.assertEqual(page.data, b"<!doctype html><html><body>Result</body></html>")
+
+    async def test_explicit_token_budget_is_preserved(self):
+        post = self.responses(reply("", "length"), reply("result"))
+        with patch.dict(os.environ, {"CODE_MAX_TOKENS": "8192"}), patch.object(self.b, "CODE_MAX_TOKENS", 8192):
+            await self.b.handle(self.msg, "напиши код на Lua", None)
+        self.assertEqual([c.kwargs["json"]["max_tokens"] for c in post.call_args_list], [8192, 8192])
+
+    async def test_web_budget_rejected(self):
+        post = self.responses(reply(None, "length"), (400, "context_length_exceeded"), reply("<html>OK</html>"))
+        with patch.dict(os.environ, {"CODE_MAX_TOKENS": ""}):
+            await self.b.handle(self.msg, "сделай сайт html", None)
+        self.assertEqual([c.kwargs["json"]["max_tokens"] for c in post.call_args_list], [16384, 32768, 16384])
+        self.assertEqual(self.document.await_args.args[0].filename, "index.html")
+
+    async def test_http_504_recovery_with_details(self):
+        request = "зделай мега крутую 3д сцену все проработаное видео где котокроль едет на машине порше 911 5секунд видео все очень крутое крутые модели"
+        self.assertEqual(quick.intent(request), "video")
+        base = {"objects": [{"shape": "box", "id": "root", "spin": [0, 90, 0]}]}
+        extra = {"objects": [{"shape": "sphere", "parent": "root", "pos": [0, 0.7, 0]}]}
+        post = self.responses(
+            b'data: {"error":"upstream_error"}\n',
+            (504, "timeout"),
+            reply(json.dumps(base)),
+            reply(json.dumps(extra)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, result = await self.b.quick_render(Job(), request, "video", tmp, preview=True)
+            self.assertEqual(probe(result["path"])["duration"], 5)
+            self.assertEqual(plan["layers"][0]["world3d"]["objects"], base["objects"] + extra["objects"])
+        self.assertEqual(post.call_count, 4)
+        calls = [c.kwargs["json"] for c in post.call_args_list]
+        self.assertNotIn("stream", calls[1])
+        self.assertTrue(calls[2]["stream"])
+        self.assertEqual(calls[2]["messages"][1]["content"], request)
+        self.assertIn(scene3d.BASE_PASS, calls[2]["messages"][0]["content"])
+        self.assertIn(scene3d.DETAIL_PASS, calls[3]["messages"][-1]["content"])
+
+    async def test_details_fail_keep_base(self):
+        job = Job()
+        job.run = AsyncMock(return_value={"warnings": [], "path": "mock.mp4"})
+        base = {"objects": [{"shape": "box", "spin": [0, 90, 0]}]}
+        self.responses((504, "timeout"), (504, "timeout"), reply(json.dumps(base)), (504, "timeout"))
+        with patch.object(self.b.asyncio, "sleep", AsyncMock()):
+            plan, result = await self.b.quick_render(job, "сделай видео 3д 5с", "video", ".")
+        self.assertEqual(plan["layers"][0]["world3d"], base)
+        self.assertIn("базовую", result["caption"])
+        self.assertEqual(job.run.await_count, 2)
+
+    async def test_no_recovery_on_permanent_errors(self):
+        for status in (401, 402, 403, 429):
+            post = self.responses((status, "rejected"))
+            with self.assertRaises(ApiError):
+                await self.b.quick_render(Job(), "создай 3д видео 5 секунд", "video", ".")
+            self.assertEqual(post.call_count, 1)
+
     async def test_code_round_trip(self):
         code = "".join(f"v{i} = {i}\n" for i in range(6000))
         first = "```python\n" + code[:20503]

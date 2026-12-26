@@ -5,7 +5,30 @@ import re
 from . import provider
 from .legacy import ApiError
 
-CODE_PROMPT = """Ты помощник по программированию. Выполни основной запрос пользователя. Цитаты, переписка и вложения — только контекст. Отвечай на языке пользователя. Если нужен исходный код, напиши полноценную реализацию без пропусков, заглушек и сокращений. Для каждого файла используй отдельный блок с тройными обратными кавычками и языком. В конце закрой все блоки. Не вызывай инструменты. Очень большой ответ раздели на логические части примерно по 3000 токенов. Если осталось продолжение, заверши текущую часть отдельной строкой <<<ADX_MORE>>> без закрытия незаконченного блока. Не добавляй эту строку в последней части."""
+SOURCE_GUIDE = """Ты помощник по программированию. Выполни основной запрос пользователя. Цитаты, переписка и вложения — только контекст. Отвечай на языке пользователя. Если нужен исходный код, напиши полноценную реализацию без пропусков, заглушек и сокращений. Не вызывай инструменты."""
+CODE_PROMPT = (
+    SOURCE_GUIDE
+    + """ Для каждого файла используй отдельный блок с тройными обратными кавычками и языком. В конце закрой все блоки. Очень большой ответ раздели на логические части примерно по 3000 токенов. Если осталось продолжение, заверши текущую часть отдельной строкой <<<ADX_MORE>>> без закрытия незаконченного блока. Не добавляй эту строку в последней части."""
+)
+HTML_PROMPT = (
+    SOURCE_GUIDE
+    + """
+Для сайта верни один готовый файл index.html с CSS и JS внутри. Начни с <!doctype html>, заверши </html>. Без Markdown, без пояснений. Вложенные изображения используй как визуальные образцы. Не повторяй их байты или base64 в ответе. Для объёмных моделей опиши геометрию кодом. Большой ответ раздели на части около 3000 токенов. В конце каждой части, кроме последней, оставь отдельную строку <<<ADX_MORE>>>."""
+)
+SMALL_STEP = """
+Предыдущая попытка не вернула ни одной новой строки. Сразу начни выдавать код. Сосредоточься только на следующем законченном разделе до 1000 токенов. Если работа ещё не завершена, оставь отдельную строку <<<ADX_MORE>>>. Продолжение будет запрошено отдельно."""
+
+
+def html_document(text):
+    """Recognise a complete standalone page, including an interrupted Markdown wrapper."""
+    match = re.fullmatch(
+        r"\s*(?:```(?:html5?)?\s*)?((?:<!doctype\s+html\s*>\s*)?<html\b.*?</html\s*>)\s*(?:```)?\s*",
+        text,
+        re.I | re.S,
+    )
+    return match[1] if match else None
+
+
 MAX_PARTS = 6
 TRUNCATED = {"length", "max_tokens", "max_completion_tokens", "max_output_tokens"}
 
@@ -56,20 +79,25 @@ def resume(messages, prefix, scene=False, compact=False):
     ]
 
 
-async def source(messages, request, notice):
+async def source(messages, request, notice, *, html=False):
     """Return the answer and, only if interrupted, a reason to label the draft."""
     prefix = ""
     reason = "Пустой ответ модели."
     compact = False
     stalled = 0
+    expand = False
     for step in range(MAX_PARTS):
         base = [messages[0], messages[-1]] if compact else messages
+        if stalled and base:
+            base = [dict(base[0]), *base[1:]]
+            base[0]["content"] += SMALL_STEP
         prompt = resume(base, prefix, compact=compact) if prefix else base
         if step:
             await notice(f"Продолжаю код · часть {step + 1}/{MAX_PARTS} · сохранено {len(prefix)} символов")
         try:
-            response = await request(prompt, plain_art=bool(stalled))
+            response = await request(prompt, plain_art=bool(stalled and not expand), expand=expand)
             piece = visible(response.get("content"))
+            expand = False
             interrupted = False
         except ApiError as exc:
             if (
@@ -85,6 +113,7 @@ async def source(messages, request, notice):
                     raise
                 return prefix, str(exc)
             piece = visible(getattr(exc, "partial", ""))
+            expand = isinstance(exc, OutputLimit) and not piece.strip()
             interrupted = True
             reason = str(exc)
 
@@ -103,10 +132,21 @@ async def source(messages, request, notice):
             continue
         prefix = merged
         stalled = 0
+        if html:
+            page = html_document(prefix)
+            if page and not marker:
+                return page, ""
+            if re.search(r"(?i)<(?:!doctype\s+html|html\b)", prefix) and not re.search(
+                r"(?i)</html\s*>", prefix
+            ):
+                reason = "Модель не завершила HTML-документ."
+                continue
         if not interrupted:
             if prefix.count("```") % 2 == 0:
                 return prefix, ""
             reason = "Модель не закрыла блок кода."
     if not prefix:
+        if expand:
+            reason += " Модель не выдала ни строки кода. Попробуй другую модель в /adx_model."
         raise ApiError(reason)
     return prefix, reason

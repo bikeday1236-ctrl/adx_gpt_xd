@@ -30,6 +30,21 @@ POST = re.compile(
 NO_POST = re.compile(r"\b(?:без (?:монтажа|[эе]дита)|не (?:монтируй|смонтируй))\b", re.I)
 
 
+HTML = re.compile(r"\b(?:html5?|хтмл|штмл|аштиэмэль|веб[- ]?сайт)\b", re.I)
+
+
+def html_request(request):
+    return bool(
+        HTML.search(request)
+        and (CREATE_CODE.search(request) or re.match(r"^(?:нужен|хочу|код|html|хтмл)\b", request, re.I))
+        and not re.search(
+            r"\b(?:скриншот|покажи фото|запиши видео|нарисуй|дизайн сайта без кода|парсер\w*|парсинг\w*|python|питон\w*|django|flask|php|бота|несколько файлов|отдельн\w* файл\w*)\b",
+            request,
+            re.I,
+        )
+    )
+
+
 def source_request(request):
     """Explicit requests for source files take precedence over words inside the specification."""
     action = CREATE_CODE.search(request) or re.match(
@@ -37,6 +52,8 @@ def source_request(request):
         request,
         re.I,
     )
+    if html_request(request):
+        return True
     if not action:
         return False
     if MEDIA.search(request) and re.search(

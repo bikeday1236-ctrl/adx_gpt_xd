@@ -78,6 +78,7 @@ from editor.telegram import (
     diagnostics,
     report_failure,
     send_mp4,
+    start_status,
     update_status,
     video_info,
 )
@@ -272,7 +273,8 @@ def history_start(chat):
 
 fresh = Counter()
 notes_revision = Counter()
-tasks = set()
+note_tasks = {}
+note_slot = asyncio.Lock()
 NOTES_EVERY = 50
 NOTES_SYSTEM = (
     "Составь заметку по сообщениям одной темы. Бери только явные общие планы, даты, результаты и открытые "
@@ -543,7 +545,7 @@ async def archive_read(chat, fn, *args, **kwargs):
 async def update_notes(scope):
     revision = notes_revision[scope[0]]
     try:
-        async with semaphore:
+        async with note_slot:
             rows = history(scope, -1, 0, time.time() + 60, 80)
             if not rows:
                 return
@@ -568,11 +570,10 @@ async def remember(handler, message: Message, data):
     if record_message(message):
         scope = scope_of(message)
         fresh[scope] += 1
-        if fresh[scope] >= NOTES_EVERY:
+        if fresh[scope] >= NOTES_EVERY and scope not in note_tasks:
             fresh[scope] = 0
-            task = asyncio.create_task(update_notes(scope))
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
+            task = note_tasks[scope] = asyncio.create_task(update_notes(scope))
+            task.add_done_callback(lambda _: note_tasks.pop(scope, None))
     return await handler(message, data)
 
 
@@ -730,6 +731,7 @@ async def load_archive(message, bot):
     async with import_lock:
         try:
             job = JOBS[key] = request_queue.add(uid, key)
+            job.running = True
         except ApiError as exc:
             return await message.reply(str(exc))
         status = updater = None
@@ -1166,7 +1168,7 @@ async def read_reply(resp, *, scene_parts=None) -> dict:
         if choice.get("finish_reason") in continuation.TRUNCATED:
             if scene_parts is not None:
                 scene_parts.append(result["content"])
-            raise continuation.OutputLimit("Модель достигла предела токенов ответа.", 502)
+            raise continuation.OutputLimit("Достигнут лимит длины одного ответа модели.", 502)
         return result
     parts, finished = scene_parts if scene_parts is not None else [], False
     functions = {}
@@ -1195,7 +1197,7 @@ async def read_reply(resp, *, scene_parts=None) -> dict:
                 parts.clear()
             parts.append(delta["content"])
             if choice.get("finish_reason") in continuation.TRUNCATED:
-                raise continuation.OutputLimit("Модель достигла предела токенов ответа.", 502)
+                raise continuation.OutputLimit("Достигнут лимит длины одного ответа модели.", 502)
             for call in delta.get("tool_calls") or []:
                 fn = functions.setdefault(call.get("index", 0), {"name": "", "arguments": ""})
                 for k in fn:
@@ -1225,6 +1227,7 @@ async def complete(
     creative=False,
     source=False,
     expand=False,
+    recover_empty=False,
     retry_stream=False,
 ):
     # Retry a failed inference only. Telegram delivery and tool execution stay outside this loop.
@@ -1240,6 +1243,7 @@ async def complete(
                 creative=creative,
                 source=source,
                 expand=expand,
+                recover_empty=recover_empty,
                 retry_stream=retry_stream,
             )
         except ApiError as exc:
@@ -1259,6 +1263,7 @@ async def complete_once(
     creative: bool = False,
     source: bool = False,
     expand: bool = False,
+    recover_empty: bool = False,
     retry_stream: bool = False,
 ) -> dict:
     has_media = any(isinstance(m["content"], list) for m in messages)
@@ -1285,6 +1290,7 @@ async def complete_once(
                         and not plain_art
                         and (retry_stream or provider.stream_allowed(url, model)),
                         budget,
+                        recover_empty=recover_empty,
                     )
                 else:
                     full = {**plain, "temperature": TEMPERATURE, "reasoning_effort": "high" if deep else "low"}
@@ -1739,6 +1745,7 @@ async def art_once(
         messages += [{"role": "assistant", "content": previous}, {"role": "user", "content": content}]
     prefix = ""
     reasons = []
+    empty_limits = 0
     expand = False
     stalled = False
     compact = False
@@ -1754,26 +1761,35 @@ async def art_once(
                     " Верни только ближайшую часть документа, сохрани уже созданные объекты."
                 )
         elif part_index:
-            await retry_notice(
-                "Модель исчерпала токены · запрашиваю короткую сцену"
-                if expand
-                else "Не получил сцену целиком · повторяю без потока 2/2"
-            )
             retry = [dict(messages[0]), *messages[1:]]
-            retry[0]["content"] += (
-                "\nВыдай компактный, но полностью законченный результат в исходном формате. "
-                "Сохрани главного героя, действие, длительность и движение камеры. "
-                "Упрости второстепенные детали, если нужно. Без пояснений."
-            )
+            if expand:
+                await retry_notice(
+                    "Снова нет текста · уменьшаю объём рассуждений для этой попытки"
+                    if empty_limits >= 2
+                    else "Лимит одного ответа · повторяю без сокращения задания"
+                )
+                retry[0]["content"] += (
+                    "\nНачни сразу с первого символа результата. Сохрани весь замысел, детали и формат "
+                    "задания. Пиши сам документ без пояснений и вступления."
+                )
+            else:
+                await retry_notice("Не получил сцену целиком · повторяю без потока 2/2")
+                retry[0]["content"] += (
+                    "\nВыдай компактный, но полностью законченный результат в исходном формате. "
+                    "Сохрани главного героя, действие, длительность и движение камеры. "
+                    "Упрости второстепенные детали, если нужно. Без пояснений."
+                )
         try:
             response = await complete(
                 retry,
                 art=True,
                 plain_art=bool(part_index and not prefix and not expand),
                 expand=expand,
+                recover_empty=empty_limits >= 2,
                 retry_stream=stalled or (base_pass and not part_index),
             )
             expand = False
+            empty_limits = 0
             tail = continuation.visible(response.get("content"))
             failed = False
         except ApiError as exc:
@@ -1786,6 +1802,7 @@ async def art_once(
                 raise
             tail = continuation.visible(getattr(exc, "partial", ""))
             expand = isinstance(exc, continuation.OutputLimit) and not tail.strip()
+            empty_limits = empty_limits + 1 if expand else 0
             reasons.append(str(exc))
             failed = True
             if optional and not scene_fragment(tail)[1]:
@@ -1819,8 +1836,17 @@ async def art_once(
         if prefix and not stalled:
             stalled = True
             continue
+        if not prefix and expand and not optional and not base_pass and empty_limits < 3 and part_index < 2:
+            continue
         if part_index or optional or base_pass:
             break
+    if not prefix and empty_limits >= 3:
+        raise ApiError(
+            "Модель трижды достигла лимита одного ответа без видимого текста. "
+            "Попробуй другую модель в /adx_model.", 502
+        )
+    if not prefix and len(reasons) > 2:
+        raise ApiError(f"Не получил сцену за {len(reasons)} попытки. Последняя ошибка — {reasons[-1]}", 502)
     if len(reasons) >= 2 and not prefix:
         raise ApiError(f"После двух попыток сцена не готова. 1/2 — {reasons[0]} 2/2 — {reasons[-1]}", 502)
     if prefix:
@@ -3788,12 +3814,12 @@ async def studio_command(message: Message, bot: Bot):
             return await message.reply("В этой теме нет активных запросов.")
         if command == "stop":
             if request.lower() in ("queue", "all"):
-                targets = [j for j in jobs if request.lower() == "all" or not j.ready.is_set()]
+                targets = [j for j in jobs if request.lower() == "all" or not j.running]
                 for job in targets:
                     job.stop()
                 return await message.reply(f"Отменено запросов: {len(targets)}.")
             jobs[0].stop()
-            if not jobs[0].ready.is_set():
+            if not jobs[0].running:
                 await message.reply("Запрос снят с очереди.")
             return
         return await message.reply(f"{jobs[0].status} · ещё в этой теме: {len(jobs) - 1}")
@@ -4496,25 +4522,22 @@ async def run_queued(message, work, *, studio=False):
         job = request_queue.add(uid, key)
     except ApiError as exc:
         return await message.reply(str(exc))
-    status = updater = None
+    status_task = None
     failure = None
     model_token = ART_SELECTION.set(model)
     job_token = ACTIVE_JOB.set(job)
     try:
         job.sources = [m for t, m in recent_media.get(key, []) if time.time() - t < 900]
-        status = await message.reply(job.status)
-        updater = asyncio.create_task(update_status(status, job))
+        status_task = asyncio.create_task(start_status(message, job))
+        await asyncio.sleep(0)  # start the announcement without waiting for Telegram
         await job.ready.wait()
-        JOBS[key] = job
         if not studio and COOLDOWN > 0:
             left = last_request.get(uid, float("-inf")) + COOLDOWN - time.monotonic()
             if left > 0:
                 job.status = f"В очереди · пауза {math.ceil(left)} с"
                 await asyncio.sleep(left)
-        if semaphore.locked():
-            job.status = "Ожидаю свободное место для обработки"
-        async with semaphore:
-            job.started = asyncio.get_running_loop().time()
+        async with request_queue.slot(job, semaphore):
+            JOBS[key] = job
             if not studio:
                 last_request[uid] = time.monotonic()
             job.status = "Подготавливаю проект" if studio else "Начинаю обработку"
@@ -4522,8 +4545,8 @@ async def run_queued(message, work, *, studio=False):
     except asyncio.CancelledError:
         if not job.cancelled:
             raise
-        if job.ready.is_set():
-            await message.reply("Запрос остановлен.")
+        if JOBS.get(key) is job:
+            failure = "Запрос остановлен."
     except TimeoutError:
         failure = f"Лимит ожидания истёк на этапе «{job.status}»."
     except ApiError as exc:
@@ -4543,6 +4566,7 @@ async def run_queued(message, work, *, studio=False):
         if JOBS.get(key) is job:
             JOBS.pop(key)
         request_queue.done(job)
+        status, updater = await status_task if status_task else (None, None)
         if failure:
             await report_failure(message, status, updater, failure)
         else:

@@ -38,6 +38,108 @@ class QueueRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(401, self.bot.busy)
         self.assertFalse(any(key[1] == 401 for key in self.bot.JOBS))
 
+    async def test_slow_status_cannot_block_workers_or_next_sender(self):
+        b = self.bot
+        slow = message()
+        release = asyncio.Event()
+        order = []
+
+        async def slow_send(text):
+            await release.wait()
+            return AsyncMock()
+
+        async def run(job):
+            order.append(job.uid)
+            self.assertIs(b.ACTIVE_JOB.get(), job)
+            self.assertIs(b.JOBS[job.key], job)
+
+        slow.reply.side_effect = slow_send
+        with patch.object(b, "semaphore", asyncio.Semaphore(1)):
+            first = asyncio.create_task(b.run_queued(slow, run))
+            try:
+                await asyncio.sleep(0.02)
+                await asyncio.wait_for(b.run_queued(message(402), run), 1)
+                await asyncio.wait_for(b.run_queued(message(), run), 1)
+                self.assertEqual(order, [401, 402, 401])
+            finally:
+                release.set()
+                await first
+        slow.reply.assert_awaited_once()
+
+    async def test_failed_status_still_runs_work(self):
+        b = self.bot
+        msg = message()
+        msg.reply.side_effect = TimeoutError()
+        work = AsyncMock()
+        await b.run_queued(msg, work)
+        work.assert_awaited_once()
+
+    async def test_many_users_cancel_middle_then_release(self):
+        b = self.bot
+        order = []
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def run(job):
+            order.append(job.uid)
+            if len(order) == 1:
+                started.set()
+                await release.wait()
+                raise ApiError("сбой первой задачи")
+
+        with patch.object(b, "semaphore", asyncio.Semaphore(1)):
+            tasks = [
+                asyncio.create_task(b.run_queued(message(uid), run)) for uid in (401, 402, 403, 404, 401)
+            ]
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                await asyncio.sleep(0.01)
+                self.assertEqual([j.uid for j in b.request_queue.waiting], [402, 403, 404])
+                self.assertIn("очереди: 3", b.busy[404][0].status)
+                await b.studio_command(message(403, text="/stop queue"), None)
+                await asyncio.wait_for(tasks[2], 1)
+                self.assertFalse(b.busy.get(403))
+                self.assertIn("очереди: 2", b.busy[404][0].status)
+                self.assertTrue(b.busy[401][0].running)
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(*tasks), 2)
+            self.assertEqual(order, [401, 402, 404, 401])
+            self.assertFalse(b.request_queue.waiting)
+            self.assertFalse(b.semaphore.locked())
+
+    async def test_parallel_burst_preserves_owner_order_and_model(self):
+        b = self.bot
+        expected = {uid: list(range(5)) for uid in range(411, 423)}
+        done = {uid: [] for uid in expected}
+        active = set()
+        peak = 0
+
+        async def handle(uid, index):
+            async def work(job):
+                nonlocal peak
+                self.assertNotIn(uid, active)
+                active.add(uid)
+                peak = max(peak, len(active))
+                await asyncio.sleep(0.001)
+                self.assertIs(b.ACTIVE_JOB.get(), job)
+                self.assertEqual(b.ART_SELECTION.get(), f"model-{uid}")
+                self.assertEqual(job.uid, uid)
+                done[uid].append(index)
+                active.remove(uid)
+
+            await b.run_queued(message(uid, chat=uid), work)
+
+        with patch.object(b, "reply_model", lambda chat: f"model-{chat}"):
+            await asyncio.wait_for(
+                asyncio.gather(*(handle(uid, idx) for idx in range(5) for uid in expected)), 5
+            )
+        self.assertEqual(done, expected)
+        self.assertEqual(peak, 3)
+        self.assertFalse(b.request_queue.waiting)
+        self.assertFalse(b.busy)
+        self.assertFalse(b.JOBS)
+
     async def test_fifo_and_error(self):
         b = self.bot
         order = []

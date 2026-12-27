@@ -5,7 +5,9 @@ import logging
 import math
 import os
 import subprocess
+from contextvars import ContextVar
 from importlib.util import find_spec
+from weakref import WeakValueDictionary
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import (
@@ -32,11 +34,30 @@ HELP = (
 )
 
 
+_progress_job = ContextVar("progress_job", default=None)
+
+
+async def start_status(message, job):
+    """Post progress independently. A slow or rejected status must not delay generation."""
+    token = _progress_job.set(job)
+    try:
+        status = await message.reply(job.status)
+        if status is None or job.finished:
+            return status, None
+        return status, asyncio.create_task(update_status(status, job))
+    except (TelegramAPIError, TimeoutError):
+        logging.warning("Telegram не принял начальный статус, продолжаю работу")
+        return None, None
+    finally:
+        _progress_job.reset(token)
+
+
 class FloodControl:
     """Share Telegram's pause across sends and edits in one chat, including all topics."""
 
     def __init__(self):
         self.until = {}
+        self.gates = WeakValueDictionary()
 
     def defer(self, chat, seconds):
         loop = asyncio.get_running_loop()
@@ -61,12 +82,23 @@ class FloodControl:
         ):
             return await make_request(bot, method)
         loop = asyncio.get_running_loop()
+        # Keep a strong reference across retries. Waiting for a slot is FIFO per chat.
+        # Release the gate before uploading so a large video does not block the whole chat.
+        gate = self.gates.setdefault(chat, asyncio.Lock())
+        progress = _progress_job.get()
         while True:
-            while (delay := self.until.get(chat, 0) - loop.time()) > 0:
-                await asyncio.sleep(delay)
-            # Reserve a slot before yielding so simultaneous jobs cannot burst after a pause.
-            if str(chat).startswith("-"):
-                self.defer(chat, 3.25)
+            async with gate:
+                while (delay := self.until.get(chat, 0) - loop.time()) > 0:
+                    if progress and progress.finished:
+                        return None
+                    await asyncio.sleep(delay)
+                if progress:
+                    if progress.finished:
+                        return None
+                    if name in ("sendMessage", "editMessageText"):
+                        method = method.model_copy(update={"text": progress.status})
+                if str(chat).startswith("-"):
+                    self.defer(chat, 3.25)
             try:
                 return await make_request(bot, method)
             except TelegramRetryAfter as exc:

@@ -97,10 +97,13 @@ def post_requested(request):
     return bool(POST.search(request) and not NO_POST.search(request))
 
 
-def production_payloads(plain, tools, stream, token_limit):
+def production_payloads(plain, tools, stream, token_limit, *, recover_empty=False):
     """Negotiate only on rejected parameters. Never resend a successful request here."""
     model = plain["model"].lower()
     levels = ("xhigh", "max", "high") if "gpt" in model else ("max", "xhigh", "high")
+    if recover_empty:
+        # Only after two length stops with no visible output. Preserve the token cap.
+        levels = ("medium",)
     options = {}
     if tools:
         options.update(tools=tools, tool_choice="auto")
@@ -112,6 +115,8 @@ def production_payloads(plain, tools, stream, token_limit):
         yield {**plain, **options, "reasoning_effort": level}
     if options:
         yield {**plain, **options}
+        if recover_empty:
+            return
         # Some gateways reject the entire streaming or tools interface.
         for level in levels:
             yield {**plain, "reasoning_effort": level}

@@ -9,7 +9,8 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.methods import SendMessage, SendVideo
 from aiogram.types import FSInputFile
 
-from editor.telegram import FloodControl, report_failure
+from editor.jobs import Job
+from editor.telegram import FloodControl, clear_status, report_failure, start_status
 
 
 class FloodTests(unittest.IsolatedAsyncioTestCase):
@@ -54,6 +55,52 @@ class FloodTests(unittest.IsolatedAsyncioTestCase):
             t.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await t
+
+    async def test_status_refresh_and_finished_job_skip(self):
+        guard = FloodControl()
+        job = Job()
+        message = AsyncMock()
+        sent = []
+
+        async def send(bot, request):
+            sent.append(request.text)
+            return AsyncMock(text=request.text)
+
+        async def initial(text):
+            return await guard(send, None, SendMessage(chat_id=-43, text=text))
+
+        message.reply.side_effect = initial
+        guard.defer(-43, 0.05)
+        task = asyncio.create_task(start_status(message, job))
+        await asyncio.sleep(0)
+        job.status = "Рендер · 90%"
+        status, updater = await task
+        await clear_status(status, updater)
+        self.assertEqual(sent, ["Рендер · 90%"])
+        job.finished = True
+        self.assertEqual(await start_status(message, job), (None, None))
+        self.assertEqual(len(sent), 1)
+
+    async def test_chat_flood_wait_is_fifo_after_cancellation(self):
+        guard = FloodControl()
+        delivered = []
+
+        async def send(bot, request):
+            delivered.append(request.text)
+
+        def short_pause(chat, seconds):
+            FloodControl.defer(guard, chat, 0.01)
+
+        with patch.object(guard, "defer", short_pause):
+            guard.defer(-5, 1)
+            tasks = [
+                asyncio.create_task(guard(send, None, SendMessage(chat_id=-5, text=text)))
+                for text in ("a", "b", "c", "d")
+            ]
+            await asyncio.sleep(0)
+            tasks[1].cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertEqual(delivered, ["a", "c", "d"])
 
     async def test_error_stays(self):
         status = AsyncMock()

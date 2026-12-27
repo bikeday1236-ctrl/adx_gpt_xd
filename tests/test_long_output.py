@@ -18,7 +18,9 @@ from editor.project import normalize
 
 def reply(text, finish="stop"):
     return {
-        "choices": [{"finish_reason": finish, "message": {"content": text, "reasoning_content": "not-output"}}]
+        "choices": [
+            {"finish_reason": finish, "message": {"content": text, "reasoning_content": "not-output"}}
+        ]
     }
 
 
@@ -74,6 +76,33 @@ class LongOutputs(unittest.IsolatedAsyncioTestCase):
 
         post.side_effect = [make(b) for b in bodies]
         return post
+
+    async def test_scene_empty_limit_does_not_simplify(self):
+        post = self.responses(reply(None, "length"), reply("<svg/>"))
+        with patch.dict(os.environ, {"ART_MAX_TOKENS": ""}):
+            result = await self.b.art_once("full detail", "draw", images=["one", "two"])
+        self.assertEqual(result, "<svg/>")
+        a, b = [c.kwargs["json"] for c in post.call_args_list]
+        self.assertEqual(b["max_tokens"], 2 * a["max_tokens"])
+        self.assertEqual(b["reasoning_effort"], a["reasoning_effort"])
+        self.assertEqual(b["messages"][1:], a["messages"][1:])
+        self.assertNotIn("Упрости", b["messages"][0]["content"])
+        self.assertNotIn("исчерпала", str(self.b.retry_notice.await_args))
+
+    async def test_scene_empty_length_fallback_is_bounded(self):
+        self.enterContext(patch.object(self.b, "ART_MODEL", "gpt-test"))
+        empty = reply(None, "max_output_tokens")
+        post = self.responses(empty, empty, reply("<svg>", "length"), reply("</svg>"))
+        with patch.dict(os.environ, {"ART_MAX_TOKENS": "8192"}), patch.object(self.b, "ART_MAX_TOKENS", 8192):
+            self.assertEqual(await self.b.art_once("svg", "draw"), "<svg></svg>")
+        calls = [c.kwargs["json"] for c in post.call_args_list]
+        self.assertEqual([p["reasoning_effort"] for p in calls], ["xhigh", "xhigh", "medium", "xhigh"])
+        self.assertEqual([p["max_tokens"] for p in calls], [8192] * 4)
+        self.assertNotIn("not-output", str(calls))
+        post = self.responses(empty, empty, empty)
+        with self.assertRaisesRegex(ApiError, "лимита одного ответа"):
+            await self.b.art_once("svg", "draw")
+        self.assertEqual(post.call_count, 3)
 
     async def test_html_photo_no_visible_tokens(self):
         site_request = "зделай кодом хтмл сайт где будет моделтка етого чела очень проработаная можно пообглядывать повертеть"

@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .legacy import ApiError, media_lock
@@ -17,6 +18,8 @@ class Job:
         self.changed = asyncio.Event()
         self._status = "В очереди"
         self.cancelled = False
+        self.running = False
+        self.finished = False
 
     @property
     def status(self):
@@ -29,6 +32,8 @@ class Job:
             self.changed.set()
 
     def stop(self):
+        if self.cancelled or self.finished:
+            return
         self.cancelled = True
         if self.task and not self.task.done():
             self.task.cancel()
@@ -135,6 +140,7 @@ class RequestQueue:
 
     def __init__(self, per_user=6, capacity=100):
         self.lanes = {}
+        self.waiting = []
         self.per_user = per_user
         self.capacity = capacity
 
@@ -162,7 +168,32 @@ class RequestQueue:
                 job.status = "В очереди"
                 job.ready.set()
 
+    def _positions(self):
+        for pos, job in enumerate(self.waiting, 1):
+            job.status = f"Жду свободное место · позиция в общей очереди: {pos}"
+
+    @asynccontextmanager
+    async def slot(self, job, semaphore):
+        """Only lane heads enter the global FIFO, after their own cooldown."""
+        self.waiting.append(job)
+        if semaphore.locked():
+            self._positions()
+        try:
+            await semaphore.acquire()
+        finally:
+            self.waiting.remove(job)
+            self._positions()
+        try:
+            job.running = True
+            job.started = asyncio.get_running_loop().time()
+            yield
+        finally:
+            job.running = False
+            semaphore.release()
+
     def done(self, job):
+        job.finished = True
+        job.running = False
         line = self.lanes[job.uid]
         line.remove(job)
         if line:

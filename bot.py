@@ -3283,7 +3283,7 @@ TOOLS = [
     ),
     tool(
         "draw_furry",
-        "Нарисовать чиби-фурри по запросу. Сохрани именно указанное действие и точки контакта. Фото по умолчанию задаёт стиль. edit для правки последнего чиби.",
+        "Нарисовать чиби-фурри по запросу. Сохрани именно указанное действие и точки контакта. Фото даёт идеи для стиля. Рисуй самостоятельную композицию. edit для правки последнего чиби.",
         description=STR,
         edit=REVISE,
     ),
@@ -3502,7 +3502,7 @@ async def send_furry(message, request, files, folder, *, edit=False):
     key = art_key(message, "furry")
     previous = last_art.get(key) if edit else None
     refs = []
-    photos = [f for f in files if f[0] == "photo"][:2]
+    photos = [f for f in files if f[0] == "photo"][: furry.MAX_REFS]
     if photos and not NO_REF.search(request):
         parts, _ = await look(photos, folder, False)
         refs = [part["image_url"]["url"] for part in parts if part.get("type") == "image_url"]
@@ -3512,7 +3512,13 @@ async def send_furry(message, request, files, folder, *, edit=False):
         raise ApiError("В этой теме ещё нет твоего чиби. Опиши персонажа после /фури или приложи образец.")
     job = ACTIVE_JOB.get() or Job()
     png, plan, reviewed = await furry.illustrate(
-        request, refs, job, art_once, previous, revisions=min(2, ART_ROUNDS) if ART_ROUNDS > 0 else 2
+        request,
+        refs,
+        job,
+        art_once,
+        previous,
+        revisions=2 if ART_ROUNDS >= 2 else 1,
+        last_direction=last_art.get(key, {}).get("direction"),
     )
     job.status = "Отправляю чиби в PNG"
     caption = (
@@ -3528,7 +3534,7 @@ async def draw_furry(message, request, bot):
     async def work(job):
         job.status = "Подготавливаю образцы"
         items = media_of(message) + media_of(message.reply_to_message)
-        photos = [] if NO_REF.search(request) else [item for item in items if item[0] == "photo"][:2]
+        photos = [] if NO_REF.search(request) else [item for item in items if item[0] == "photo"][: furry.MAX_REFS]
         with tempfile.TemporaryDirectory() as folder:
             files = await download(photos, bot, folder)
             await send_furry(message, request, files, folder, edit=bool(furry.EDIT.search(request)))
@@ -4636,7 +4642,7 @@ async def furry_command(message: Message, bot: Bot):
         return
     if not request or not request.strip():
         return await message.reply(
-            "Пример команды — /фури котокроль в голубом худи чешет голову лапкой. Фото задаёт стиль. Чтобы сохранить внешность, напиши «сохрани персонажа»."
+            "Пример команды — /фури котокроль в голубом худи чешет голову лапкой. Можно приложить до 4 фото для вдохновения. Чтобы сохранить внешность, напиши «сохрани персонажа»."
         )
     await draw_furry(message, request.strip(), bot)
 

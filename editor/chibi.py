@@ -571,6 +571,10 @@ def render_free(svg, plan, size=1536):
         raise ValueError("Ожидается один SVG до 90000 символов")
     try:
         root = validate_svg(svg)
+        background = root.get("data-background", "transparent")
+        if background != "transparent" and not HEX.fullmatch(background):
+            raise ValueError("Нужен цвет фона #RRGGBB")
+        plan = {**plan, "background": background, "sticker": root.get("data-sticker") != "false"}
         if any(
             el.tag.split("}")[-1]
             not in (

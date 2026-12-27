@@ -84,7 +84,7 @@ class FreshDrawing(unittest.IsolatedAsyncioTestCase):
         model = AsyncMock(
             side_effect=[json.dumps(data), SVG, '{"action_ok":true,"score":12,"patch":{"pose":"wave"}}']
         )
-        goal = "лиса с зонтиком"
+        goal = "свободно лиса с зонтиком"
         _, plan, checked = await furry.illustrate(goal, refs, SimpleNamespace(), model)
         self.assertTrue(checked)
         self.assertEqual(plan["pose"], "free")
@@ -102,7 +102,7 @@ class FreshDrawing(unittest.IsolatedAsyncioTestCase):
     async def test_free_gesture_repaired_then_checked(self):
         bad = '{"action_ok":false,"issue":"лапка не касается головы"}'
         model = AsyncMock(side_effect=[SVG, bad, REVISED, OK])
-        _, plan, checked = await furry.illustrate("лапкой чешет головну", [], SimpleNamespace(), model)
+        _, plan, checked = await furry.illustrate("свободно лапкой чешет головну", [], SimpleNamespace(), model)
         self.assertTrue(checked)
         self.assertEqual(plan["svg"], REVISED)
         draw, first, fix, second = model.await_args_list
@@ -112,7 +112,7 @@ class FreshDrawing(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first.kwargs["images"], second.kwargs["images"])
         with self.assertRaisesRegex(ApiError, "действие"):
             await furry.illustrate(
-                "бежит", [], SimpleNamespace(), AsyncMock(side_effect=[SVG, bad, REVISED, bad])
+                "свободно бежит", [], SimpleNamespace(), AsyncMock(side_effect=[SVG, bad, REVISED, bad])
             )
 
     async def test_unchanged_edit_is_retried_without_new_composition(self):
@@ -219,19 +219,19 @@ class Review(unittest.IsolatedAsyncioTestCase):
         _, plan, checked = await furry.illustrate("по шаблону трёт глаз", [], SimpleNamespace(), model)
         self.assertTrue(checked)
         self.assertIn("left", plan["arms"])
-        with self.assertRaisesRegex(ApiError, "действие"):
-            model = AsyncMock(side_effect=['{"pose":"sit"}', '{"action_ok":false,"score":99,"patch":{}}'])
-            await furry.illustrate("по шаблону прыгает", [], SimpleNamespace(), model, revisions=0)
+        model = AsyncMock(side_effect=['{"pose":"sit"}', '{"action_ok":false,"score":99,"patch":{}}'])
+        _, plan, checked = await furry.illustrate("прыгает", [], SimpleNamespace(), model, revisions=0)
+        self.assertEqual((plan["pose"], checked), ("sit", False))
 
     async def test_off_menu_action_can_draw_arbitrary_geometry(self):
         svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000"><path fill="#127fed" d="M100 300 L900 400 L500 900 Z"/></svg>'
-        model = AsyncMock(side_effect=['{"pose":"wave"}', svg, '{"action_ok":true,"score":91,"patch":{}}'])
+        model = AsyncMock(side_effect=[svg, '{"action_ok":true,"score":91,"patch":{}}'])
         png, plan, checked = await furry.illustrate(
-            "по шаблону летит на дельтаплане", [], SimpleNamespace(), model
+            "свободно летит на дельтаплане", [], SimpleNamespace(), model
         )
         self.assertEqual(plan["pose"], "free")
         self.assertTrue(checked)
-        self.assertEqual(model.await_args_list[1].args[0], furry.DRAW)
+        self.assertEqual(model.await_args_list[0].args[0], furry.DRAW)
         with Image.open(io.BytesIO(png)) as im:
             self.assertEqual(im.getpixel((768, 768)), (18, 127, 237, 255))
         with self.assertRaises(ValueError):
@@ -320,7 +320,7 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
     async def test_fresh_composition_then_edit(self):
         b = self.bot
         bot = AsyncMock()
-        cmd = self.msg.model_copy(update={"text": "/фури котик в лесу"})
+        cmd = self.msg.model_copy(update={"text": "/фури свободно котик в лесу"})
         calls = AsyncMock(side_effect=[{"content": piece} for piece in (SVG, OK, REVISED, OK, SVG, OK)])
         with patch.object(b, "complete", calls):
             await b.furry_command(cmd, bot)

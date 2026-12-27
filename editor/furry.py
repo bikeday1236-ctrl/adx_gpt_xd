@@ -342,4 +342,23 @@ async def illustrate(request, refs, job, ask, previous=None, revisions=1, last_d
             if candidate is None:
                 issue = str(report.get("issue", ""))[:700]
                 plan, png = await free_draw(
-                    ask, brief + "\nПроверь действие. " + issue, plan.get("svg"    return first
+                    ask, brief + "\nПроверь действие. " + issue, plan.get("svg"), issue, direction
+                )
+            else:
+                png = await asyncio.to_thread(chibi.render, candidate)
+                plan = candidate
+            seen.append(plan)
+        except (ApiError, ValueError, RecursionError, TimeoutError) as exc:
+            if isinstance(exc, ApiError) and ("Фильтр" in str(exc) or exc.status == 403):
+                raise
+            logging.warning("Не удалось проверить чиби, этап %d (%s)", i + 1, type(exc).__name__)
+            break
+    if best:
+        return best[2], best[1], True
+    if rejected and "svg" not in first[1]:
+        return first
+    if rejected:
+        raise ApiError(
+            "Проверка показала, что действие на рисунке не совпало с запросом. Не отправляю неверную позу."
+        )
+    return first

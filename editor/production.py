@@ -97,7 +97,7 @@ def post_requested(request):
     return bool(POST.search(request) and not NO_POST.search(request))
 
 
-def production_payloads(plain, tools, stream, token_limit, *, recover_empty=False):
+def production_payloads(plain, tools, stream, token_limit, *, recover_empty=False, no_thinking=False):
     """Negotiate only on rejected parameters. Never resend a successful request here."""
     model = plain["model"].lower()
     levels = ("xhigh", "max", "high") if "gpt" in model else ("max", "xhigh", "high")
@@ -111,6 +111,17 @@ def production_payloads(plain, tools, stream, token_limit, *, recover_empty=Fals
         options["max_tokens"] = token_limit
     if stream:
         options["stream"] = True
+    if no_thinking:
+        # DeepSeek shares max_tokens between reasoning and the answer: at high effort
+        # it can spend the whole budget thinking and return no drawing at all.
+        # Gateways disagree on the switch name, so try all of them, then each alone.
+        off = {"reasoning_effort": "none"}
+        thinking = {"thinking": {"type": "disabled"}}
+        template = {"chat_template_kwargs": {"thinking": False, "enable_thinking": False}}
+        for extra in ({**off, **thinking, **template}, off, thinking):
+            yield {**plain, **options, **extra}
+        # The gateway rejected every switch. Ask for the least reasoning it accepts.
+        levels = ("low",)
     for level in levels:
         yield {**plain, **options, "reasoning_effort": level}
     if options:

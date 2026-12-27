@@ -75,10 +75,11 @@ class Review(unittest.IsolatedAsyncioTestCase):
     async def test_compare_every_pass_and_rollback(self):
         model = AsyncMock(
             side_effect=[
+                '{"line":"fine","shapes":"round","identity":"copy me","pose":"wave"}',
                 '{"pose":"sit"}',
-                '{"score":68,"issue":"scarf missing","patch":{"outfit":"scarf"}}',
-                '{"score":92,"patch":{"pose":"paws"}}',
-                '{"score":74,"patch":{"outfit":"none"}}',
+                '{"action_ok":true,"score":68,"issue":"scarf missing","patch":{"outfit":"scarf"}}',
+                '{"action_ok":true,"score":92,"patch":{"pose":"paws"}}',
+                '{"action_ok":true,"score":74,"patch":{"outfit":"none"}}',
             ]
         )
         refs = ["sample1", "sample2"]
@@ -86,34 +87,107 @@ class Review(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reviewed)
         self.assertEqual((plan["pose"], plan["outfit"]), ("sit", "scarf"))
         self.assertEqual(png, chibi.render(plan))
+        self.assertEqual(model.await_args_list[0].kwargs["images"], refs)
+        self.assertNotIn("images", model.await_args_list[1].kwargs)
+        self.assertNotIn("copy me", model.await_args_list[1].args[1])
+        self.assertNotIn("wave", model.await_args_list[1].args[1])
+        self.assertIn("fine", model.await_args_list[1].args[1])
         actual = []
-        for call in model.await_args_list[1:]:
+        for call in model.await_args_list[2:]:
             images = call.kwargs["images"]
-            self.assertEqual(images[0], furry.style_card())
-            self.assertEqual(images[1:3], refs)
+            self.assertEqual(len(images), 1)
             actual.append(images[-1])
         self.assertEqual(len(set(actual)), 3)
         self.assertEqual(actual[1], furry.preview(png))
-        self.assertEqual(model.await_count, 4)
+        self.assertEqual(model.await_count, 5)
 
     async def test_failed_or_invalid_review(self):
         model = AsyncMock(side_effect=['{"pose":"stand"}', ApiError("vision not available", 400)])
         png, _, checked = await furry.illustrate("кот", [], SimpleNamespace(), model)
         self.assertFalse(checked)
         self.assertTrue(png.startswith(b"\x89PNG"))
-        model = AsyncMock(side_effect=['{"pose":"sit"}', '{"score":80,"patch":{"tilt":360}}'])
+        model = AsyncMock(side_effect=['{"pose":"sit"}', '{"action_ok":true,"score":80,"patch":{"tilt":360}}'])
         _, plan, checked = await furry.illustrate("сидит", [], SimpleNamespace(), model)
         self.assertTrue(checked)
         self.assertEqual(plan["tilt"], 0)
 
     async def test_edit_previous_and_stop(self):
-        model = AsyncMock(side_effect=['{"eyes":"bad"}', '{"outfit":"bell"}', '{"score":97,"patch":{}}'])
+        model = AsyncMock(
+            side_effect=['{"eyes":"bad"}', '{"outfit":"bell"}', '{"action_ok":true,"score":97,"patch":{}}']
+        )
         old = chibi.update(chibi.DEFAULT, {"species": "fox", "fur": "#DF9388"})
         _, changed, checked = await furry.illustrate("добавь колокольчик", [], SimpleNamespace(), model, old)
         self.assertTrue(checked)
         self.assertEqual(model.await_count, 3)
         self.assertEqual(changed, {**old, "outfit": "bell"})
         self.assertEqual(old["outfit"], "none")
+
+    async def test_scratch_beats_substituted_wave_and_uses_tilt(self):
+        model = AsyncMock(
+            side_effect=[
+                '{"species":"catbunny","outfit":"hoodie","pose":"wave"}',
+                '{"action_ok":true,"score":86,"patch":{"pose":"wave","tilt":15}}',
+                '{"action_ok":true,"score":96,"patch":{}}',
+            ]
+        )
+        png, plan, checked = await furry.illustrate(
+            "котокроль лапкой чешет головну", [], SimpleNamespace(), model
+        )
+        self.assertTrue(checked)
+        self.assertEqual(plan["arms"], {"right": {"hand": "scratch", "target": "head"}})
+        self.assertEqual(plan["pose"], "stand")
+        self.assertEqual(plan["tilt"], 15)
+        self.assertEqual(model.await_args.kwargs["images"], [furry.preview(png)])
+        self.assertNotEqual(png, chibi.render({"species": "catbunny", "outfit": "hoodie", "pose": "wave"}))
+        _, _, tip = chibi.joint_points(plan, "right")
+        self.assertAlmostEqual(tip[0], 191.772, delta=1)
+        self.assertAlmostEqual(tip[1], 207.947, delta=1)
+        self.assertNotEqual(tip, chibi.joint_points({**plan, "tilt": 0}, "right")[2])
+
+    async def test_action_rejected_even_with_high_score(self):
+        model = AsyncMock(
+            side_effect=[
+                '{"pose":"stand"}',
+                '{"action_ok":false,"score":99,"patch":{"arms":{"left":{"target":"eye"}}}}',
+                '{"action_ok":true,"score":80,"patch":{}}',
+            ]
+        )
+        _, plan, checked = await furry.illustrate("трёт глаз", [], SimpleNamespace(), model)
+        self.assertTrue(checked)
+        self.assertIn("left", plan["arms"])
+        with self.assertRaisesRegex(ApiError, "действие"):
+            model = AsyncMock(side_effect=['{"pose":"sit"}', '{"action_ok":false,"score":99,"patch":{}}'])
+            await furry.illustrate("прыгает", [], SimpleNamespace(), model, revisions=0)
+
+    async def test_off_menu_action_can_draw_arbitrary_geometry(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000"><path fill="#127fed" d="M100 300 L900 400 L500 900 Z"/></svg>'
+        model = AsyncMock(side_effect=['{"pose":"wave"}', svg, '{"action_ok":true,"score":91,"patch":{}}'])
+        png, plan, checked = await furry.illustrate("летит на дельтаплане", [], SimpleNamespace(), model)
+        self.assertEqual(plan["pose"], "free")
+        self.assertTrue(checked)
+        self.assertEqual(model.await_args_list[1].args[0], furry.DRAW)
+        with Image.open(io.BytesIO(png)) as im:
+            self.assertEqual(im.getpixel((768, 768)), (18, 127, 237, 255))
+        with self.assertRaises(ValueError):
+            chibi.render_free(svg.replace("<path", "<script"), plan)
+
+    def test_scratch_does_not_force_a_front_view(self):
+        goal = "кот в профиль идёт и чешет голову"
+        self.assertIsNone(furry.pose_plan(chibi.DEFAULT, {"pose": "free"}, goal))
+
+    def test_contact_and_explicit_wave(self):
+        old = chibi.update(chibi.DEFAULT, {"pose": "wave", "outfit": "scarf"})
+        goal = "теперь правой лапкой почёсывает голову, не машет"
+        plan = furry.pose_plan(old, {"pose": "wave"}, goal)
+        self.assertEqual(plan["outfit"], "scarf")
+        self.assertIn("left", plan["arms"])
+        wave = furry.pose_plan(plan, {"pose": "wave"}, "теперь машет")
+        self.assertEqual(wave["arms"], {})
+        self.assertEqual(wave["pose"], "wave")
+        self.assertIsNone(furry.scratch_side("не чешет голову, а машет"))
+        for bad in ({"target": [0, float("nan")]}, {"target": "no"}, {"target": "head", "elbow": [1, 9999]}):
+            with self.assertRaises(ValueError):
+                chibi.update(chibi.DEFAULT, {"arms": {"left": bad}})
 
 
 class Telegram(unittest.IsolatedAsyncioTestCase):
@@ -145,26 +219,29 @@ class Telegram(unittest.IsolatedAsyncioTestCase):
         cmd = self.msg.model_copy(update={"text": "/фури кот по фото", "reply_to_message": ref})
         calls = AsyncMock(
             side_effect=[
-                {"content": '{"pose":"wave"}'},
-                {"content": '{"score":98,"patch":{}}'},
+                {"content": '{"line":"thin","identity":"gray kitten"}'},
+                {"content": '{"pose":"sit"}'},
+                {"content": '{"action_ok":true,"score":98,"patch":{}}'},
                 {"content": '{"outfit":"hoodie"}'},
-                {"content": '{"score":97,"patch":{}}'},
+                {"content": '{"action_ok":true,"score":97,"patch":{}}'},
             ]
         )
         with patch.object(b, "complete", calls), patch.object(b, "draw", AsyncMock()) as photo:
             await b.furry_command(cmd, bot)
             await b.furry_command(self.msg.model_copy(update={"text": "/фурри добавь худи"}), bot)
             photo.assert_not_awaited()
-        self.assertEqual(calls.await_count, 4)
+        self.assertEqual(calls.await_count, 5)
         first = calls.await_args_list[0].args[0][1]["content"]
         self.assertTrue(first[1]["image_url"]["url"].startswith("data:image/jpeg"))
-        review = calls.await_args_list[1].args[0][1]["content"]
-        self.assertEqual(len(review), 4)
-        self.assertEqual(review[2], first[1])
+        design = calls.await_args_list[1].args[0][1]["content"]
+        self.assertIn("gray kitten", design)
+        review = calls.await_args_list[2].args[0][1]["content"]
+        self.assertEqual(len(review), 2)
+        self.assertNotEqual(review[1], first[1])
         self.assertEqual(self.send.await_count, 2)
         self.assertEqual(self.send.await_args.args[0].filename, "chibi.png")
         plan = b.last_art[b.art_key(cmd, "furry")]
-        self.assertEqual((plan["pose"], plan["outfit"]), ("wave", "hoodie"))
+        self.assertEqual((plan["pose"], plan["outfit"]), ("sit", "hoodie"))
         self.assertIsNone(self.send.await_args.kwargs["caption"])
         self.assertIn("draw_furry", b.TOOL_NAMES)
         with self.assertRaises(ApiError):

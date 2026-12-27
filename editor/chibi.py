@@ -1,9 +1,10 @@
 """Parametric vector stickers. Model input is a palette, pose and optional bounded paths."""
 
 import io
+import math
 import re
 
-from .legacy import validate_svg
+from .legacy import render_svg, validate_svg
 
 INK = "#15131A"
 WHITE = "#FFFFFF"
@@ -28,6 +29,7 @@ DEFAULT = {
     "sticker": True,
     "background": "transparent",
     "details": [],
+    "arms": {},
 }
 HEX = re.compile(r"#[0-9a-fA-F]{6}")
 # Absolute coordinates in the local drawing plane. No XML or free-form attributes.
@@ -61,10 +63,51 @@ def _detail(item):
     return dict(d=" ".join(tokens), fill=color, layer=layer, line=item.get("line") is not False)
 
 
+# Each contact point lives in head coordinates and follows the head tilt.
+CONTACTS = {
+    "head": (142, 164),
+    "ear": (159, 101),
+    "cheek": (119, 321),
+    "eye": (58, 260),
+    "mouth": (16, 344),
+    "chin": (27, 386),
+    "forehead": (68, 146),
+}
+SIDES = {"left": -1, "right": 1}  # screen coordinates
+
+
+def _point(value):
+    return (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(type(n) in (int, float) and math.isfinite(n) for n in value)
+        and -405 <= value[0] <= 405
+        and -65 <= value[1] <= 720
+    )
+
+
+def _validate_arms(arms):
+    if not isinstance(arms, dict) or set(arms) - SIDES.keys():
+        raise ValueError("arms содержит только left и right")
+    for arm in arms.values():
+        if not isinstance(arm, dict) or set(arm) - {"target", "elbow", "hand"}:
+            raise ValueError("Нужны target и при необходимости elbow и hand")
+        target = arm.get("target")
+        if not ((isinstance(target, str) and target in CONTACTS) or _point(target)):
+            raise ValueError("target — точка на голове или координаты [x,y]")
+        if "elbow" in arm and not _point(arm["elbow"]):
+            raise ValueError("elbow должен быть парой координат")
+        if arm.get("hand", "closed") not in ("closed", "palm", "scratch", "hold"):
+            raise ValueError("Неверный жест кисти")
+
+
 def update(base, changes):
     if not isinstance(changes, dict) or not changes or set(changes) - DEFAULT.keys():
         raise ValueError("Нужны поля из описания персонажа")
     plan = {**base, **changes}
+    _validate_arms(plan["arms"])
+    if plan["arms"] and plan["pose"] not in ("stand", "sit", "portrait"):
+        raise ValueError("Для arms выбери stand, sit или portrait")
     for key, choices in OPTIONS.items():
         if plan[key] not in choices:
             raise ValueError("Проверь поле " + key)
@@ -308,7 +351,18 @@ def body(p):
         + path(arm)
         + path("M164 604 Q159 592 153 578 M193 588 L184 568")
     )
-    if p["pose"] == "wave":
+    if p["arms"]:
+        for side, sign in SIDES.items():
+            if side in p["arms"]:
+                continue
+            if sit:
+                other = path(
+                    "M101 379 Q143 389 122 451 L65 569 Q41 602 9 578 L51 420", accent if hoodie else fur
+                )
+            else:
+                other = arm_body
+            result += group(other, f"scale({sign} 1)")
+    elif p["pose"] == "wave":
         result += group(arm_body, "scale(-1 1)")
         result += path("M85 389 Q134 360 158 428 L205 347 L277 380 Q209 630 76 463", accent if hoodie else fur)
         result += group(paw(p), "translate(249 345) rotate(22)")
@@ -345,9 +399,86 @@ def body(p):
 HEART = "M0 26 C-72 -16 -18 -55 0 -20 C18 -55 72 -16 0 26Z"
 
 
+def joint_points(p, side):
+    sign = SIDES[side]
+    arm = p["arms"][side]
+    target = arm["target"]
+    if isinstance(target, str):
+        dx, dy = CONTACTS[target]
+        dx *= sign
+        dy -= 375
+        a = math.radians(p["tilt"])
+        tip = (dx * math.cos(a) - dy * math.sin(a), 375 + dx * math.sin(a) + dy * math.cos(a))
+    else:
+        tip = tuple(target)
+    x, y = tip
+    shoulder = (sign * 93, 425)
+    if "elbow" in arm:
+        elbow = tuple(arm["elbow"])
+    elif y < 250:
+        elbow = (sign * min(342, max(233, abs(x) + 75)), 345)
+    elif y < 405:
+        elbow = (sign * max(155, abs(x) + 39), 443)
+    else:
+        elbow = (sign * 125 + x * 0.27, min(592, y + 36))
+    return shoulder, elbow, tip
+
+
+def articulated_arm(p, side):
+    """Draw one connected sleeve around a bent centerline, then its oriented paw."""
+    arm = p["arms"][side]
+    (sx, sy), (ex, ey), (x, y) = joint_points(p, side)
+    sign = SIDES[side]
+    vx, vy = x - ex, y - ey
+    length = max(math.hypot(vx, vy), 1)
+    angle = math.degrees(math.atan2(vx, -vy))
+    # The wrist terminates underneath the paw, not at its outer edge.
+    wx, wy = x - vx / length * 24, y - vy / length * 24
+    curve = f"M{sx} {sy} L{0.26 * sx + 0.74 * ex} {0.26 * sy + 0.74 * ey} Q{ex} {ey} {0.74 * ex + 0.26 * wx} {0.74 * ey + 0.26 * wy} L{wx} {wy}"
+    color = p["accent"] if p["outfit"] == "hoodie" else p["fur"]
+    outline = path(curve, width=83, stroke=INK) + path(curve, width=77, stroke=color)
+    # Blend the sleeve into the torso while keeping the armpit open.
+    outline += oval(sx - 10 * sign, sy + 4, 35, 35, color)
+    if length > 90:
+        outline += group(
+            path("M-38 60 Q0 74 38 60", width=2.2, stroke=INK if p["outfit"] == "hoodie" else p["shade"]),
+            f"translate({x} {y}) rotate({angle})",
+        )
+    gesture = arm.get("hand", "closed")
+    if gesture == "palm":
+        hand = group(paw(p), "scale(.83)")
+    elif gesture == "hold":
+        hand = path(
+            "M-38 21 Q-53 -14 -27 -32 Q9 -55 31 -36 Q43 -25 34 -16 Q51 -6 39 9 Q50 26 29 36 Q-15 49 -38 21Z",
+            p["light"],
+        )
+        hand += path("M34 -16 L14 -11 M39 9 L18 11")
+    elif gesture == "scratch":
+        hand = path(
+            "M-37 26 Q-60 10 -52 -25 C-48 -44 -31 -44 -24 -36 C-20 -59 4 -63 12 -44 C27 -62 46 -51 43 -28 Q56 -6 33 26 Q-2 41 -37 26Z",
+            p["light"],
+        )
+        hand += path("M-24 -36 L-24 -20 M12 -44 Q7 -35 9 -26 M-52 -12 Q-35 -20 -27 -6", width=2.3)
+        hand += path("M-37 -54 Q-46 -64 -40 -74 M-14 -68 Q-20 -78 -14 -86 M12 -69 Q7 -82 14 -88", width=3.5)
+    else:
+        hand = path(
+            "M-38 24 Q-60 -13 -40 -36 Q-26 -51 -9 -42 Q5 -54 20 -44 Q41 -47 45 -24 Q52 0 36 24 Q0 42 -38 24Z",
+            p["light"],
+        )
+        hand += path("M-9 -42 L-12 -26 M20 -44 L18 -30", width=2.3)
+    return outline + group(hand, f"translate({x} {y}) rotate({angle}) scale({sign} 1)")
+
+
 def foreground(p):
     pose = p["pose"]
     result = ""
+    if p["arms"]:
+        result = "".join(articulated_arm(p, side) for side in p["arms"])
+        if pose == "sit":
+            for side, sign in SIDES.items():
+                if side not in p["arms"]:
+                    result += oval(33 * sign, 565, 35, 37, p["light"], 2.7)
+        return result
     if pose in ("paws", "portrait"):
         sleeve = path(
             "M58 500 Q81 417 125 387 L193 417 Q197 475 130 545 Q70 582 58 500",
@@ -397,8 +528,6 @@ def resting(p):
 
 def render(plan, size=1536):
     import cairosvg
-    import cv2
-    import numpy as np
     from PIL import Image
 
     p = update(DEFAULT, plan)
@@ -431,6 +560,48 @@ def render(plan, size=1536):
         rgba = img.convert("RGBA")
     if p["pose"] == "portrait":
         rgba = rgba.crop((0, 0, rgba.width, 1590))
+    return _frame(rgba, p, size)
+
+
+def render_free(svg, plan, size=1536):
+    """Render model-drawn geometry with no built-in character or pose underneath."""
+    from PIL import Image
+
+    if not isinstance(svg, str) or len(svg) > 90000:
+        raise ValueError("Ожидается один SVG до 90000 символов")
+    try:
+        root = validate_svg(svg)
+        if any(
+            el.tag.split("}")[-1]
+            not in (
+                "svg",
+                "g",
+                "path",
+                "ellipse",
+                "circle",
+                "rect",
+                "polygon",
+                "polyline",
+                "line",
+                "title",
+                "desc",
+            )
+            for el in root.iter()
+        ):
+            raise ValueError("Используй только плоские фигуры и контуры")
+        data = render_svg(svg, (1000, 1000), True)
+        with Image.open(io.BytesIO(data)) as im:
+            rgba = im.convert("RGBA")
+    except Exception as exc:
+        raise ValueError("Нужен безопасный квадратный SVG на прозрачном фоне") from exc
+    return _frame(rgba, plan, size)
+
+
+def _frame(rgba, p, size):
+    import cv2
+    import numpy as np
+    from PIL import Image
+
     box = rgba.getbbox()
     if (
         not box

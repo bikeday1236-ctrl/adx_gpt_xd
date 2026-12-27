@@ -180,7 +180,7 @@ HELP = (
     "Эдиты: пришли 1–10 фото (альбомом или по одному) и напиши /адхгпт сделай эдит / гиф / коллаж\n"
     "/адхгпт сделай видео: мяч прыгает по траве\n"
     "Ответь на видео: /адхгпт обрежь с 2 по 8 секунду и ускорь\n\n"
-    "/фури рыжий лисёнок машет лапой — чиби PNG. /фури добавь шарф — правка\n"
+    "/фури рыжий лисёнок трёт глаз — чиби PNG. /фури добавь шарф — правка\n"
     "/фото кот в космосе — нарисовать картинку\n\n"
     "/studio — монтаж с предпросмотром, /fx — собственные эффекты\n"
     "/cutout — убрать фон фото, /cutout #00FF00 — убрать зелёный фон\n"
@@ -3283,7 +3283,7 @@ TOOLS = [
     ),
     tool(
         "draw_furry",
-        "Нарисовать одного чиби-фурри с проверкой результата по фото. Укажи вид, окраску, эмоцию, позу, одежду и детали. edit для правки последнего чиби.",
+        "Нарисовать чиби-фурри по запросу. Сохрани именно указанное действие и точки контакта. Фото по умолчанию задаёт стиль. edit для правки последнего чиби.",
         description=STR,
         edit=REVISE,
     ),
@@ -3436,10 +3436,7 @@ async def run_tool(
 
     description = str(args.get("description") or request)[:3000]
     if name == "draw_furry":
-        prompt = (
-            request if description == request else f"{request[:2200]}\nДетали рисунка: {description[:1600]}"
-        )
-        await send_furry(message, prompt, files, folder, edit=bool(args.get("edit")))
+        await send_furry(message, request, files, folder, edit=bool(args.get("edit")))
     elif name == "timeline":
         await deliver_project(message, await timeline(args, files, folder))
     elif name == "cutout":
@@ -4639,7 +4636,7 @@ async def furry_command(message: Message, bot: Bot):
         return
     if not request or not request.strip():
         return await message.reply(
-            "Пример команды — /фури серый полосатый кот в голубом шарфе машет лапой. Можно ответить на фото или приложить до двух образцов."
+            "Пример команды — /фури котокроль в голубом худи чешет голову лапкой. Фото задаёт стиль. Чтобы сохранить внешность, напиши «сохрани персонажа»."
         )
     await draw_furry(message, request.strip(), bot)
 

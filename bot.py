@@ -1168,7 +1168,7 @@ async def read_reply(resp, *, scene_parts=None) -> dict:
         if choice.get("finish_reason") in continuation.TRUNCATED:
             if scene_parts is not None:
                 scene_parts.append(result["content"])
-            raise continuation.OutputLimit("Достигнут лимит длины одного ответа модели.", 502)
+            raise continuation.OutputLimit(provider.output_stop(choice["finish_reason"], body.get("usage")), 502)
         return result
     parts, finished = scene_parts if scene_parts is not None else [], False
     functions = {}
@@ -1197,7 +1197,7 @@ async def read_reply(resp, *, scene_parts=None) -> dict:
                 parts.clear()
             parts.append(delta["content"])
             if choice.get("finish_reason") in continuation.TRUNCATED:
-                raise continuation.OutputLimit("Достигнут лимит длины одного ответа модели.", 502)
+                raise continuation.OutputLimit(provider.output_stop(choice["finish_reason"], event.get("usage")), 502)
             for call in delta.get("tool_calls") or []:
                 fn = functions.setdefault(call.get("index", 0), {"name": "", "arguments": ""})
                 for k in fn:
@@ -1249,7 +1249,8 @@ async def complete(
         except ApiError as exc:
             if art or source or attempt or exc.status not in provider.TRANSIENT:
                 raise
-            await retry_notice("Связь с моделью прервалась · повторяю запрос 2/2")
+            reason = str(exc) if isinstance(exc, continuation.OutputLimit) else "Связь с моделью прервалась"
+            await retry_notice(reason + " · повторяю запрос 2/2")
 
 
 async def complete_once(
@@ -1323,7 +1324,11 @@ async def complete_once(
                                     and not isinstance(exc, continuation.OutputLimit)
                                 ):
                                     provider.pause_stream(url, model)
-                                error = type(exc)(f"{model} · {exc}", exc.status)
+                                detail = str(exc)
+                                if isinstance(exc, continuation.OutputLimit):
+                                    budget = payload.get("max_tokens", payload.get("max_completion_tokens"))
+                                    detail += f" · бот запросил до {budget} токенов" if budget else " · предел API неизвестен"
+                                error = type(exc)(f"{model} · {detail}", exc.status)
                                 if fragments is not None and exc.status in provider.TRANSIENT:
                                     error.partial = "".join(fragments) + getattr(exc, "partial", "")
                                     log.info(
@@ -1350,7 +1355,8 @@ async def complete_once(
                             detail = (await resp.text())[:600].lower()
                             cause = provider.failure(detail, status)
                             log.warning("Model %s HTTP %s: %s", model, status, cause)
-                            cause = type(cause)(f"{model} · HTTP {status} · {cause}", cause.status)
+                            delay = provider.retry_delay(resp.headers) if cause.status == 429 else ""
+                            cause = type(cause)(f"{model} · HTTP {status} · {cause}{delay}", cause.status)
                             if (art or source) and status in (400, 402, 422) and not reduced:
                                 key_limit = (
                                     "max_completion_tokens"
@@ -1369,7 +1375,7 @@ async def complete_once(
                                 if cap and cause.status not in (401, 403, 429):
                                     reduced = True
                                     pending = [{**payload, key_limit: cap}]
-                                    await retry_notice(f"API ограничил ответ · повторяю с {cap} токенами")
+                                    await retry_notice(f"{cause} · повторяю с {cap} токенами")
                                     continue
                             if status in (400, 422) and (
                                 cause.status in (401, 402, 403, 429) or isinstance(cause, provider.InputError)
@@ -1746,6 +1752,7 @@ async def art_once(
     prefix = ""
     reasons = []
     empty_limits = 0
+    notice = ""
     expand = False
     stalled = False
     compact = False
@@ -1753,7 +1760,7 @@ async def art_once(
         retry = messages
         if prefix:
             await retry_notice(
-                f"Продолжаю сцену · часть {part_index + 1}/{continuation.MAX_PARTS} · {len(prefix)} символов"
+                notice + f"Продолжаю сцену · часть {part_index + 1}/{continuation.MAX_PARTS} · {len(prefix)} символов"
             )
             retry = continuation.resume(messages, prefix, scene=True, compact=compact)
             if stalled:
@@ -1764,9 +1771,7 @@ async def art_once(
             retry = [dict(messages[0]), *messages[1:]]
             if expand:
                 await retry_notice(
-                    "Снова нет текста · уменьшаю объём рассуждений для этой попытки"
-                    if empty_limits >= 2
-                    else "Лимит одного ответа · повторяю без сокращения задания"
+                    reasons[-1] + (" · уменьшаю объём рассуждений" if empty_limits >= 2 else " · повторяю задание")
                 )
                 retry[0]["content"] += (
                     "\nНачни сразу с первого символа результата. Сохрани весь замысел, детали и формат "
@@ -1790,6 +1795,7 @@ async def art_once(
             )
             expand = False
             empty_limits = 0
+            notice = ""
             tail = continuation.visible(response.get("content"))
             failed = False
         except ApiError as exc:
@@ -1802,6 +1808,7 @@ async def art_once(
                 raise
             tail = continuation.visible(getattr(exc, "partial", ""))
             expand = isinstance(exc, continuation.OutputLimit) and not tail.strip()
+            notice = str(exc) + " · " if isinstance(exc, continuation.OutputLimit) else ""
             empty_limits = empty_limits + 1 if expand else 0
             reasons.append(str(exc))
             failed = True
@@ -1843,7 +1850,7 @@ async def art_once(
     if not prefix and empty_limits >= 3:
         raise ApiError(
             "Модель трижды достигла лимита одного ответа без видимого текста. "
-            "Попробуй другую модель в /adx_model.", 502
+            + reasons[-1] + ". Попробуй другую модель в /adx_model.", 502
         )
     if not prefix and len(reasons) > 2:
         raise ApiError(f"Не получил сцену за {len(reasons)} попытки. Последняя ошибка — {reasons[-1]}", 502)
@@ -1851,6 +1858,8 @@ async def art_once(
         raise ApiError(f"После двух попыток сцена не готова. 1/2 — {reasons[0]} 2/2 — {reasons[-1]}", 502)
     if prefix:
         detail = reasons[-1] if reasons else "Нет конца документа."
+        if part_index + 1 == continuation.MAX_PARTS:
+            detail = f"Лимит бота — {continuation.MAX_PARTS} частей сцены. " + detail
         raise ApiError(
             f"Код сцены не завершён. Попыток — {part_index + 1}, получено {len(prefix)} символов. {detail}",
             502,
@@ -3452,7 +3461,7 @@ async def run_tool(
         if gif and not path.endswith(".gif"):
             path = await as_gif(path, folder)
         if os.path.getsize(path) > 49_000_000:
-            raise ApiError("Ролик получился слишком большим. Выбери более короткий отрезок.")
+            raise ApiError("Ролик превысил лимит отправки бота — 49 МБ. Выбери более короткий отрезок.")
         with open(path, "rb") as f:
             data = BufferedInputFile(
                 f.read(),
@@ -4674,7 +4683,9 @@ async def tooken_image(prompt: str, source=None, mime="image/jpeg", *, high_qual
                             with open(source.name, "rb") as reopened:
                                 return await tooken_image(prompt, reopened, mime, high_quality=False)
                         return await tooken_image(prompt, high_quality=False)
-                    raise ApiError(f"Tooken Image вернул HTTP {resp.status}. Проверь доступ к модели и баланс.")
+                    cause = provider.failure((await resp.text())[:1000], resp.status)
+                    delay = provider.retry_delay(resp.headers) if resp.status == 429 else ""
+                    raise ApiError(f"Tooken Image · HTTP {resp.status} · {cause}{delay}", cause.status)
                 result = await resp.json()
                 image = base64.b64decode(result["data"][0]["b64_json"], validate=True)
                 if not image.startswith(b"\x89PNG\r\n\x1a\n"):

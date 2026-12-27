@@ -98,7 +98,8 @@ class Job:
             )
             result = None
             try:
-                async with asyncio.timeout(510 if op == "render" else 85):
+                seconds = 510 if op == "render" else 85
+                async with asyncio.timeout(seconds):
                     proc.stdin.write(json.dumps(payload, allow_nan=False).encode())
                     await proc.stdin.drain()
                     proc.stdin.close()
@@ -122,7 +123,7 @@ class Job:
                         raise ApiError("Обработчик остановлен. Снизь сложность или разрешение.")
                     return result
             except TimeoutError:
-                raise ApiError("Превышено время обработки. Сократи проект.")
+                raise ApiError(f"Превышено время обработки. Лимит этапа {op} — {seconds} с.")
             finally:
                 if proc.returncode is None:
                     try:
@@ -150,7 +151,7 @@ class RequestQueue:
                 f"У тебя уже {self.per_user} запросов. Проверь /progress или отмени ожидающие через /stop queue."
             )
         if sum(map(len, self.lanes.values())) >= self.capacity:
-            raise ApiError("Сейчас очередь заполнена. Повтори запрос позже.")
+            raise ApiError(f"Сейчас очередь заполнена. Общий лимит — {self.capacity} запросов.")
         job = Job()
         job.uid, job.key = uid, key
         job.ready = asyncio.Event()

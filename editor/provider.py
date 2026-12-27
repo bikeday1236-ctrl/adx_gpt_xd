@@ -39,6 +39,43 @@ class ContextLimit(InputError):
     """The prompt and requested output exceeded the model context."""
 
 
+def output_stop(reason, usage):
+    """Only expose known numeric counters, never the raw provider response."""
+    usage = usage if isinstance(usage, dict) else {}
+    details = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+    counts = [
+        ("вход", usage.get("prompt_tokens", usage.get("input_tokens"))),
+        ("выход", usage.get("completion_tokens", usage.get("output_tokens"))),
+        ("из них на рассуждения", details.get("reasoning_tokens") if isinstance(details, dict) else None),
+    ]
+    stats = "".join(f" · {label} {n}" for label, n in counts if type(n) is int and 0 <= n < 10**10)
+    return f"Лимит длины одного ответа ({reason}){stats}"
+
+
+def rate_error(data):
+    if re.search(r"tokens? per min|\btpm\b", data):
+        unit = "токенов в минуту (TPM)"
+    elif re.search(r"requests? per min|\brpm\b", data):
+        unit = "запросов в минуту (RPM)"
+    elif re.search(r"requests? per day|\brpd\b", data):
+        unit = "запросов за день (RPD)"
+    else:
+        return ApiError("Лимит частоты API. Провайдер не уточнил тип ограничения.", 429)
+    info = f"Лимит {unit}"
+    for key, label in (("limit", "предел"), ("used", "использовано"), ("requested", "запрошено")):
+        match = re.search(r"\b" + key + r"[: ]+([\d,]{1,14})\b", data)
+        if match:
+            info += f" · {label} {match[1].replace(',', '')}"
+    return ApiError(info, 429)
+
+
+def retry_delay(headers):
+    seconds = headers.get("Retry-After")
+    if isinstance(seconds, str) and re.fullmatch(r"[0-9]{1,8}", seconds):
+        return f" · повтор через {seconds} с"
+    return ""
+
+
 def failure(error, http=None):
     if isinstance(error, str):
         try:
@@ -55,16 +92,20 @@ def failure(error, http=None):
     data = json.dumps(error, ensure_ascii=False).lower()[:2000]
     if re.search(r"content[_ -]?filter|moderation|safety|policy.violation|refusal", data):
         return ApiError("Фильтр модели отклонил запрос.", 403)
-    if re.search(r"context[_ ]length|context window|too many tokens|prompt.too.long", data):
-        return ContextLimit("Запрос не помещается в контекст модели. Сократи описание или число вложений.", 400)
+    if re.search(r"context[_ ]length|context window|prompt.too.long", data):
+        match = re.search(r"(?:context length|context window)(?: is| of|:)? ([0-9,]{1,14}) tokens", data)
+        if match:
+            return ContextLimit(f"Лимит контекста модели — {match[1]} токенов на запрос и ответ.", 400)
+
+        return ContextLimit(
+            "Запрос не помещается в контекст модели. Сократи описание или число вложений.", 400
+        )
     if re.search(
         r"(?:image|vision|multimodal).{0,40}(?:unsupported|not supported)|does not support.{0,25}image", data
     ):
         return InputError(
             "Модель не принимает фото. Выбери модель с поддержкой изображений или настрой VISION_MODEL.", 400
         )
-    if re.search(r"rate[_ -]?limit|too many requests|per minute", data):
-        return ApiError("Достигнут лимит частоты запросов или токенов. Попробуй позже.", 429)
     if re.search(
         r"insufficient.quota|quota.exceeded|quota.exhausted|exceeded.{0,20}quota|billing.hard.limit", data
     ):
@@ -76,8 +117,13 @@ def failure(error, http=None):
         return ApiError("API сообщил, что для этого запроса недостаточно средств.", 402)
     if http == 402 or status == "402":
         return ApiError("API требует оплату (402). Проверь тариф и доступный баланс у провайдера.", 402)
-    if http == 429 or status == "429":
-        return ApiError("Достигнут лимит запросов провайдера. Попробуй позже.", 429)
+    if http == 429 or status == "429" or re.search(r"rate[_ -]?limit|too many requests|per minute", data):
+        return rate_error(data)
+    ceiling = output_limit(data, 10**10)
+    if ceiling:
+        return InputError(f"Лимит длины ответа у провайдера — {ceiling} токенов.", 400)
+    if "too many tokens" in data:
+        return InputError("Лимит токенов. API не уточнил, на входе или на выходе.", 400)
     if (
         http in (401, 403)
         or status in ("401", "403")

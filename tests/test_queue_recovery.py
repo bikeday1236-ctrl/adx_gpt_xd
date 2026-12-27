@@ -268,6 +268,7 @@ class QueueRecovery(unittest.IsolatedAsyncioTestCase):
             r.status = 200
             if isinstance(reply, tuple):
                 r.status, body = reply
+                r.headers = {"Retry-After": "21"} if r.status == 429 else {}
                 r.text = AsyncMock(return_value=body)
             elif isinstance(reply, list):
                 r.headers = {"Content-Type": "text/event-stream"}
@@ -357,6 +358,7 @@ class QueueRecovery(unittest.IsolatedAsyncioTestCase):
     async def test_provider_causes(self):
         for status, detail, expected in [
             (429, "rate limit: quota per minute", "частоты"),
+            (429, "rate limit: requests per minute", "RPM.*21 с"),
             (402, "payment required", "средств"),
             (400, "image input is not supported", "VISION_MODEL"),
             (400, "context_length_exceeded", "контекст"),

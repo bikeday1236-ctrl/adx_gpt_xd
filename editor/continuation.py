@@ -86,6 +86,7 @@ async def source(messages, request, notice, *, html=False, prefix=""):
     stalled = 0
     expand = False
     retry_stream = False
+    limit_notice = ""
     for step in range(MAX_PARTS):
         base = [messages[0], messages[-1]] if compact else messages
         if stalled and base and base[0]["role"] == "system":
@@ -93,7 +94,8 @@ async def source(messages, request, notice, *, html=False, prefix=""):
             base[0]["content"] += SMALL_STEP
         prompt = resume(base, prefix, compact=compact) if prefix else base
         if step or prefix:
-            await notice(f"Продолжаю код · часть {step + 1}/{MAX_PARTS} · сохранено {len(prefix)} символов")
+            await notice(limit_notice + f"Продолжаю код · часть {step + 1}/{MAX_PARTS} · сохранено {len(prefix)} символов")
+            limit_notice = ""
         try:
             response = await request(
                 prompt,
@@ -120,6 +122,8 @@ async def source(messages, request, notice, *, html=False, prefix=""):
                 return prefix, str(exc)
             piece = visible(getattr(exc, "partial", ""))
             retry_stream = bool(prefix and exc.status in (504, 524) and not piece.strip())
+            if isinstance(exc, OutputLimit):
+                limit_notice = str(exc) + " · "
             expand = isinstance(exc, OutputLimit) and not piece.strip()
             interrupted = True
             reason = str(exc)
@@ -152,6 +156,8 @@ async def source(messages, request, notice, *, html=False, prefix=""):
             if prefix.count("```") % 2 == 0:
                 return prefix, ""
             reason = "Модель не закрыла блок кода."
+    else:
+        reason = f"Лимит бота — {MAX_PARTS} частей кода. " + reason
     if not prefix:
         if expand:
             reason += " Модель не выдала ни строки кода. Попробуй другую модель в /adx_model."

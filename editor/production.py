@@ -97,6 +97,11 @@ def post_requested(request):
     return bool(POST.search(request) and not NO_POST.search(request))
 
 
+# "low" thinks a little; "high" thinks more but is slower and may run out of tokens.
+DEEPSEEK_EFFORT = "high"
+DEEPSEEK_TOKENS = 32768
+
+
 def production_payloads(plain, tools, stream, token_limit, *, recover_empty=False, no_thinking=False):
     """Negotiate only on rejected parameters. Never resend a successful request here."""
     model = plain["model"].lower()
@@ -112,15 +117,16 @@ def production_payloads(plain, tools, stream, token_limit, *, recover_empty=Fals
     if stream:
         options["stream"] = True
     if no_thinking:
-        # DeepSeek shares max_tokens between reasoning and the answer: at high effort
-        # it can spend the whole budget thinking and return no drawing at all.
-        # Gateways disagree on the switch name, so try all of them, then each alone.
+        # Set for DeepSeek drawings. Reasoning shares max_tokens with the answer,
+        # so keep the effort modest and leave more room than the default.
+        if not recover_empty:
+            roomy = {**options, "max_tokens": max(token_limit or 0, DEEPSEEK_TOKENS)}
+            yield {**plain, **roomy, "reasoning_effort": DEEPSEEK_EFFORT}
+        # Reasoning ate the whole budget twice, or the gateway rejected the request.
         off = {"reasoning_effort": "none"}
         thinking = {"thinking": {"type": "disabled"}}
-        template = {"chat_template_kwargs": {"thinking": False, "enable_thinking": False}}
-        for extra in ({**off, **thinking, **template}, off, thinking):
+        for extra in ({**off, **thinking}, off, thinking):
             yield {**plain, **options, **extra}
-        # The gateway rejected every switch. Ask for the least reasoning it accepts.
         levels = ("low",)
     for level in levels:
         yield {**plain, **options, "reasoning_effort": level}
@@ -192,4 +198,5 @@ def edit_options(data, fmt, duration):
         ):
             raise ApiError("Монтажёр выбрал неверный отрезок или скорость.")
         args["clips"].append(clip)
+    return args
     return args

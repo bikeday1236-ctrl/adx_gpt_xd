@@ -75,12 +75,20 @@ class Production(unittest.IsolatedAsyncioTestCase):
                 render.assert_awaited_once()
             self.assertIsNone(b.ART_SELECTION.get())
 
+    def test_deepseek_drawing_turns_thinking_off(self):
+        plain = {"model": "deepseek/deepseek-v4.1-flash", "messages": []}
+        tries = list(production.production_payloads(plain, None, True, 16384, no_thinking=True))
+        self.assertEqual(tries[0]["reasoning_effort"], "none")
+        self.assertEqual(tries[0]["thinking"], {"type": "disabled"})
+        self.assertEqual(tries[0]["max_tokens"], 16384)
+        self.assertNotIn("max", [x.get("reasoning_effort") for x in tries])
+
     async def test_negotiation_and_text(self):
         b = self.bot
         with (
-            patch.object(b, "PROVIDERS", [("key", "url", "deepseek")]),
+            patch.object(b, "PROVIDERS", [("key", "url", "base-model")]),
             patch.object(b, "ART_MODEL", None),
-            patch.object(b, "DEEP_MODEL", "deepseek"),
+            patch.object(b, "DEEP_MODEL", "base-model"),
             patch.object(b.aiohttp, "ClientSession") as session,
             patch.object(b, "read_reply", AsyncMock(return_value={"content": "ok"})),
         ):

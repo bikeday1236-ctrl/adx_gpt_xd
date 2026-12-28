@@ -39,6 +39,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    ReplyParameters,
 )
 
 from chat_import import ImportIssue, import_group
@@ -171,6 +172,7 @@ HELP = (
     "Напиши /адхгпт и свой запрос, например:\n"
     "/адхгпт объясни, что такое Python\n\n"
     "/adx_model — выбор модели ответов, /adx_model default — вернуть MODEL хостинга\n"
+    "/sayA текст — отправить от имени бота в группе или ответом (админы и @Ax1zr)\n"
     "/адхгпт! — думать тщательнее (дольше)\n\n"
     "Можно ответить (Reply) этой командой на любое сообщение. "
     "Для рисунка и монтажа по умолчанию используются только задание и файлы.\n"
@@ -336,8 +338,13 @@ def human_text(m):
     return content
 
 
+SAY_COMMAND = re.compile(r"^/saya(?:@(\w+))?(?:\s+(.*))?$", re.I | re.S)
+
+
 def record_message(m, edited=False):
     if m.chat.type not in ("group", "supergroup") or not m.from_user or m.from_user.is_bot:
+        return False
+    if SAY_COMMAND.fullmatch(m.text or ""):
         return False
     if m.content_type.value not in (
         "text",
@@ -2398,11 +2405,9 @@ def model_menu(chat):
     )
 
 
-async def may_change_model(chat, user, bot):
+async def may_manage_chat(chat, user, bot):
     if not user or user.is_bot:
         return False
-    if chat.type == "private":
-        return chat.id == user.id
     if chat.type not in ("group", "supergroup"):
         return False
     if (user.username or "").lower() == "ax1zr":
@@ -2412,6 +2417,37 @@ async def may_change_model(chat, user, bot):
     except TelegramAPIError:
         return False
     return member.status in ("creator", "administrator")
+
+
+async def may_change_model(chat, user, bot):
+    if chat.type == "private":
+        return bool(user and not user.is_bot and chat.id == user.id)
+    return await may_manage_chat(chat, user, bot)
+
+
+@dp.message(F.text.regexp(SAY_COMMAND))
+async def say_as_bot(message: Message, bot: Bot):
+    if message.chat.type not in ("group", "supergroup") or message.sender_chat:
+        return
+    target, text = SAY_COMMAND.fullmatch(message.text).groups()
+    if target and target.lower() != (await bot.me()).username.lower():
+        return
+    if not await may_manage_chat(message.chat, message.from_user, bot):
+        return
+    try:
+        await message.delete()
+    except (TelegramAPIError, TimeoutError):
+        return await message.answer("Не удалось удалить команду. Проверь право бота удалять сообщения.")
+    if not text or not text.strip():
+        return await message.answer("Напиши /sayA и текст сообщения.")
+    parent = message.reply_to_message
+    reply = None
+    if parent and not parent.forum_topic_created:
+        reply = ReplyParameters(message_id=parent.message_id, allow_sending_without_reply=False)
+    try:
+        await message.answer(text, reply_parameters=reply, parse_mode=None)
+    except TelegramBadRequest:
+        await message.answer("Не удалось отправить текст. Проверь исходное сообщение и попробуй ещё раз.")
 
 
 @dp.message(Command("adx_model"))

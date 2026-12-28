@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.methods import DeleteMessage, GetChatMember, GetMe, SendMessage
+from aiogram.methods import DeleteMessage, GetChatMember, GetMe, SendMessage, SendPhoto, SendVideo
 from aiogram.types import Message, Update
 
 
@@ -25,6 +25,7 @@ class SayTests(unittest.IsolatedAsyncioTestCase):
         fail=False,
         chat="supergroup",
         anonymous=False,
+        media=None,
     ):
         self.calls.clear()
         data = dict(
@@ -38,6 +39,11 @@ class SayTests(unittest.IsolatedAsyncioTestCase):
         )
         if reply:
             data["reply_to_message"] = dict(data, message_id=6, text="hello")
+        if media:
+            data["caption"] = data.pop("text")
+            data["has_media_spoiler"] = True
+            file = dict(file_id="original", file_unique_id="unique", width=600, height=400)
+            data[media] = [dict(file, file_id="small"), file] if media == "photo" else dict(file, duration=5)
         if anonymous:
             data["sender_chat"] = data["chat"]
         msg = Message.model_validate(data)
@@ -90,3 +96,23 @@ class SayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(isinstance(c, SendMessage) for c in self.calls), 1)
         await self.run_cmd("/sayA")
         self.assertIn("Напиши", self.calls[-1].text)
+
+    async def test_media_caption_and_reply(self):
+        for media, method, cmd in (("photo", SendPhoto, "/сауа"), ("video", SendVideo, "/sayA")):
+            await self.run_cmd(cmd + " Привет!\nВторая строка", media=media, reply=True)
+            self.assertEqual(list(map(type, self.calls)), [GetChatMember, DeleteMessage, method])
+            sent = self.calls[-1]
+            self.assertEqual(getattr(sent, media), "original")
+            self.assertEqual(sent.caption, "Привет!\nВторая строка")
+            self.assertTrue(sent.has_spoiler)
+            self.assertEqual(sent.message_thread_id, 3)
+            self.assertEqual(sent.reply_parameters.message_id, 6)
+
+    async def test_media_no_caption_and_permissions(self):
+        await self.run_cmd("/сауа", media="video", name="Ax1zr", role="member")
+        self.assertEqual(list(map(type, self.calls)), [DeleteMessage, SendVideo])
+        self.assertIsNone(self.calls[-1].caption)
+        await self.run_cmd("/сауа текст", media="photo", role="member")
+        self.assertEqual(list(map(type, self.calls)), [GetChatMember])
+        await self.run_cmd(media="video", fail=True)
+        self.assertEqual(list(map(type, self.calls)), [GetChatMember, DeleteMessage, SendMessage])

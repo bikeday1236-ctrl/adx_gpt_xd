@@ -172,7 +172,7 @@ HELP = (
     "Напиши /адхгпт и свой запрос, например:\n"
     "/адхгпт объясни, что такое Python\n\n"
     "/adx_model — выбор модели ответов, /adx_model default — вернуть MODEL хостинга\n"
-    "/sayA текст — отправить от имени бота в группе или ответом (админы и @Ax1zr)\n"
+    "/sayA или /сауа — текст или подпись к фото и видео от имени бота (админы и @Ax1zr)\n"
     "/адхгпт! — думать тщательнее (дольше)\n\n"
     "Можно ответить (Reply) этой командой на любое сообщение. "
     "Для рисунка и монтажа по умолчанию используются только задание и файлы.\n"
@@ -338,13 +338,13 @@ def human_text(m):
     return content
 
 
-SAY_COMMAND = re.compile(r"^/saya(?:@(\w+))?(?:\s+(.*))?$", re.I | re.S)
+SAY_COMMAND = re.compile(r"^/(?:saya|сауа)(?:@(\w+))?(?:\s+(.*))?$", re.I | re.S)
 
 
 def record_message(m, edited=False):
     if m.chat.type not in ("group", "supergroup") or not m.from_user or m.from_user.is_bot:
         return False
-    if SAY_COMMAND.fullmatch(m.text or ""):
+    if SAY_COMMAND.fullmatch(m.text or m.caption or ""):
         return False
     if m.content_type.value not in (
         "text",
@@ -858,6 +858,8 @@ async def chat_info(message: Message, bot: Bot):
 @dp.message.outer_middleware()
 async def collect(handler, message: Message, data):
     """Альбом приходит отдельными сообщениями: собираем и обрабатываем один раз."""
+    if not message.media_group_id and SAY_COMMAND.fullmatch(message.caption or ""):
+        return await handler(message, data)
     if message.from_user and (
         message.photo
         or message.video
@@ -2425,29 +2427,41 @@ async def may_change_model(chat, user, bot):
     return await may_manage_chat(chat, user, bot)
 
 
-@dp.message(F.text.regexp(SAY_COMMAND))
+@dp.message(F.text.regexp(SAY_COMMAND) | ((F.photo | F.video) & F.caption.regexp(SAY_COMMAND)))
 async def say_as_bot(message: Message, bot: Bot):
     if message.chat.type not in ("group", "supergroup") or message.sender_chat:
         return
-    target, text = SAY_COMMAND.fullmatch(message.text).groups()
+    target, text = SAY_COMMAND.fullmatch(message.text or message.caption).groups()
     if target and target.lower() != (await bot.me()).username.lower():
         return
     if not await may_manage_chat(message.chat, message.from_user, bot):
         return
+    if message.media_group_id:
+        return await message.answer("Для /sayA отправь одно фото или видео отдельно от альбома.")
     try:
         await message.delete()
     except (TelegramAPIError, TimeoutError):
         return await message.answer("Не удалось удалить команду. Проверь право бота удалять сообщения.")
-    if not text or not text.strip():
-        return await message.answer("Напиши /sayA и текст сообщения.")
+    if not (message.photo or message.video or (text or "").strip()):
+        return await message.answer("Напиши /sayA и текст или добавь команду в подпись к фото или видео.")
     parent = message.reply_to_message
     reply = None
     if parent and not parent.forum_topic_created:
         reply = ReplyParameters(message_id=parent.message_id, allow_sending_without_reply=False)
     try:
+        if message.photo or message.video:
+            options = dict(
+                caption=text or None,
+                has_spoiler=message.has_media_spoiler,
+                reply_parameters=reply,
+                parse_mode=None,
+            )
+            if message.photo:
+                return await message.answer_photo(message.photo[-1].file_id, **options)
+            return await message.answer_video(message.video.file_id, **options)
         await message.answer(text, reply_parameters=reply, parse_mode=None)
     except TelegramBadRequest:
-        await message.answer("Не удалось отправить текст. Проверь исходное сообщение и попробуй ещё раз.")
+        await message.answer("Не удалось отправить сообщение. Проверь исходное сообщение и попробуй ещё раз.")
 
 
 @dp.message(Command("adx_model"))

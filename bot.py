@@ -19,6 +19,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter
 from contextvars import ContextVar
@@ -43,7 +44,19 @@ from aiogram.types import (
 )
 
 from chat_import import ImportIssue, import_group
-from editor import bugshot, continuation, duels, furry, knb, production, provider, quick, scene3d, world3d
+from editor import (
+    bugshot,
+    continuation,
+    duels,
+    furry,
+    knb,
+    production,
+    provider,
+    quick,
+    quotum,
+    scene3d,
+    world3d,
+)
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
 from editor.jobs import Job, RequestQueue
@@ -89,11 +102,18 @@ TOOKEN_IMAGE_MODEL = CF_TOKEN if CF_TOKEN == "gpt-image-2.5-sunburst" else None
 if TOOKEN_IMAGE_MODEL:
     CF_TOKEN = None  # Never use a model ID as a Cloudflare credential.
 
-API_URL = os.getenv("API_URL") or "https://uncensoredlabs.dev/v1/chat/completions"
-MODEL = os.getenv("MODEL") or "qwen4-35b-a3b-abliterated"
-DEEP_MODEL = os.getenv("DEEP_MODEL") or MODEL
-VISION_MODEL = os.getenv("VISION_MODEL")  # модель для картинок, если основная их не видит
-ART_MODEL = os.getenv("ART_MODEL")
+QUOTUM, MODEL, PROVIDERS, TOOKEN_KEY = quotum.configure(os.environ)
+KEY_COOLDOWNS = provider.KeyCooldowns()
+
+
+def configured_model(name):
+    value = (os.getenv(name) or "").strip() or None
+    return quotum.ALIASES.get(value, value) if QUOTUM else value
+
+
+DEEP_MODEL = configured_model("DEEP_MODEL") or MODEL
+VISION_MODEL = configured_model("VISION_MODEL")
+ART_MODEL = configured_model("ART_MODEL")
 ART_SELECTION = ContextVar("art_selection", default=None)
 ART_MAX_TOKENS = int(os.getenv("ART_MAX_TOKENS") or 16384)
 CODE_MAX_TOKENS = int(os.getenv("CODE_MAX_TOKENS") or 16384)
@@ -104,37 +124,8 @@ TEMPERATURE = float(os.getenv("TEMPERATURE") or 0.7)
 MAX_PARALLEL = max(1, int(os.getenv("MAX_PARALLEL") or 3))
 RUN_SECONDS = int(os.getenv("RUN_SECONDS") or 0)  # 0 = без обмеження
 
-# (ключ, адрес, модель); второй провайдер по умолчанию тот же, что первый
-PROVIDERS = [
-    (key, url, model)
-    for key, url, model in (
-        (os.getenv("UNCENSOREDLABS_KEY_1"), API_URL, MODEL),
-        (os.getenv("UNCENSOREDLABS_KEY_2"), os.getenv("API_URL_2") or API_URL, os.getenv("MODEL_2") or MODEL),
-    )
-    if key
-]
-
-
-def full_url(url: str) -> str:
-    url = url.strip().rstrip("/")
-    return url + "/chat/completions" if url.endswith("/v1") else url
-
-
-PROVIDERS = [(k.strip(), full_url(u), m.strip()) for k, u, m in PROVIDERS]
-if TOOKEN_IMAGE_MODEL:
-    # A shared Tooken key must not go to the default provider during --check.
-    PROVIDERS = [
-        (
-            k,
-            "https://tooken.club/v1/chat/completions"
-            if k.startswith("tc_live_") and u == "https://uncensoredlabs.dev/v1/chat/completions"
-            else u,
-            m,
-        )
-        for k, u, m in PROVIDERS
-    ]
-for _, url, model in PROVIDERS:
-    print("Провайдер:", url, "модель:", model, flush=True)
+for index, (_, url, model) in enumerate(PROVIDERS, 1):
+    print("Провайдер:", url, "модель:", model, "ключ №", index, flush=True)
 
 # Команда кирилицею не є "справжньою" командою Telegram, тому розбираємо її самі
 CMD = re.compile(r"^/(?:адхгпт|adhgpt)(!)?(?:@(\w+))?(!)?(?:(?:\s+|(?<=!))(.*))?$", re.I | re.S)
@@ -1165,6 +1156,8 @@ async def read_reply(resp, *, scene_parts=None) -> dict:
         body = await resp.json()
         if not isinstance(body, dict):
             raise ValueError("Нужен ответ JSON")
+        if body.get("duplicate_response"):
+            raise provider.failure("duplicate_response")
         if body.get("error"):
             raise provider.failure(body["error"])
         choice = (body.get("choices") or [{}])[0]
@@ -1242,6 +1235,7 @@ async def complete(
     recover_empty=False,
     retry_stream=False,
 ):
+    request_id = uuid.uuid4()
     # Retry a failed inference only. Telegram delivery and tool execution stay outside this loop.
     for attempt in range(2):
         try:
@@ -1250,6 +1244,7 @@ async def complete(
                 deep,
                 tools,
                 art,
+                request_id=request_id,
                 selected=selected,
                 plain_art=plain_art,
                 creative=creative,
@@ -1271,6 +1266,7 @@ async def complete_once(
     tools: list | None = None,
     art: bool = False,
     *,
+    request_id: uuid.UUID | None = None,
     selected: str | None = None,
     plain_art: bool = False,
     creative: bool = False,
@@ -1280,16 +1276,27 @@ async def complete_once(
     retry_stream: bool = False,
 ) -> dict:
     has_media = any(isinstance(m["content"], list) for m in messages)
+    routes = []
+    for key, url, model in PROVIDERS:
+        if url == PROVIDERS[0][1]:
+            model = PROVIDERS[0][2]
+            if deep:
+                model = DEEP_MODEL
+            if art:
+                model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
+        if selected and not art:
+            model = selected
+        if has_media and VISION_MODEL:
+            model = VISION_MODEL
+        routes.append((key, url, model))
+    routes = KEY_COOLDOWNS.ready(routes)
+    request_id = request_id or uuid.uuid4()
     try:
         async with aiohttp.ClientSession(timeout=MODEL_TIMEOUT) as session:
-            for number, (key, url, model) in enumerate(PROVIDERS, 1):
-                model = DEEP_MODEL if deep and number == 1 else model
-                if selected and not art:
-                    model = selected
-                if art and number == 1:
-                    model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
-                if has_media and VISION_MODEL:
-                    model = VISION_MODEL
+            for number, route in enumerate(routes, 1):
+                key, url, model = route
+                more = number < len(routes)
+                switch_key = False
                 plain = {"model": model, "messages": messages}
                 if art or creative:
                     budget = ART_MAX_TOKENS if art else CODE_MAX_TOKENS if source else None
@@ -1319,18 +1326,29 @@ async def complete_once(
                     payload = pending.pop(0)
                     if skip.intersection(payload):
                         continue
-                    async with session.post(
-                        url, json=payload, headers={"Authorization": f"Bearer {key}"}
-                    ) as resp:
+                    headers = {"Authorization": f"Bearer {key}"}
+                    if url == quotum.URL:
+                        # Keep the ID on retries of the same request, separate changed parameters.
+                        options = {k: v for k, v in payload.items() if k not in ("messages", "tools")}
+                        options["with_tools"] = bool(payload.get("tools"))
+                        headers["Idempotency-Key"] = uuid.uuid5(
+                            request_id, json.dumps(options, sort_keys=True)
+                        ).hex
+                    async with session.post(url, json=payload, headers=headers, allow_redirects=False) as resp:
                         status = resp.status
                         if status == 200:
-                            fragments = [] if art or source else None
+                            fragments = [] if art or source or payload.get("stream") else None
                             try:
                                 reply = await read_reply(resp, scene_parts=fragments)
                             except ApiError as exc:
                                 log.warning(
                                     "Model %s HTTP 200 stream=%s: %s", model, bool(payload.get("stream")), exc
                                 )
+                                if exc.status in (402, 429) and len(PROVIDERS) > 1:
+                                    KEY_COOLDOWNS.pause(route, exc.status, resp.headers)
+                                    if more and not any(fragments or []) and not getattr(exc, "partial", ""):
+                                        switch_key = True
+                                        break
                                 if (
                                     payload.get("stream")
                                     and exc.status in provider.TRANSIENT
@@ -1370,6 +1388,14 @@ async def complete_once(
                             log.warning("Model %s HTTP %s: %s", model, status, cause)
                             delay = provider.retry_delay(resp.headers) if cause.status == 429 else ""
                             cause = type(cause)(f"{model} · HTTP {status} · {cause}{delay}", cause.status)
+                            if url == quotum.URL and status == 202:
+                                raise ApiError("Quotum ещё обрабатывает этот запрос.", 202)
+                            if cause.status == 403:
+                                raise cause
+                            if cause.status in (402, 429) and more:
+                                KEY_COOLDOWNS.pause(route, cause.status, resp.headers)
+                                switch_key = True
+                                break
                             if (art or source) and status in (400, 402, 422) and not reduced:
                                 key_limit = (
                                     "max_completion_tokens"
@@ -1390,8 +1416,12 @@ async def complete_once(
                                     pending = [{**payload, key_limit: cap}]
                                     await retry_notice(f"{cause} · повторяю с {cap} токенами")
                                     continue
+                            if cause.status in (402, 429):
+                                if len(PROVIDERS) > 1:
+                                    KEY_COOLDOWNS.pause(route, cause.status, resp.headers)
+                                raise cause
                             if status in (400, 422) and (
-                                cause.status in (401, 402, 403, 429) or isinstance(cause, provider.InputError)
+                                cause.status in (401, 409) or isinstance(cause, provider.InputError)
                             ):
                                 raise cause
                             if status in provider.TRANSIENT:
@@ -1418,11 +1448,12 @@ async def complete_once(
                                     )
                     if status not in (400, 422):
                         break
-                if status in (502, 503, 504, 524) and number < len(PROVIDERS):
+                if switch_key:
+                    log.info("Лимит ключа · следующий ключ для %s", model)
                     continue
-                if status in (401, 403, 429) and number < len(PROVIDERS):
+                if more and status in (401, 403, 502, 503, 504, 524):
                     continue
-                if status in (401, 402, 403, 429):
+                if status in (401, 402, 403, 409, 429):
                     raise cause
                 if status != 200:
                     raise ApiError(f"Сервер модели вернул ошибку (HTTP {status}).", status)
@@ -2339,7 +2370,7 @@ async def edit_video(plan: dict, video, source: str, folder: str) -> str:
     return out
 
 
-REPLY_MODELS = {
+LEGACY_MODELS = {
     "gpt-6.3-astra": "GPT 6.3 Astra",
     "gpt-6.2-sol": "GPT 6.2 Sol",
     "gpt-6.1-terra": "GPT 6.1 Terra",
@@ -2360,9 +2391,18 @@ REPLY_MODELS = {
 }
 
 
+QUOTUM_CATALOG = quotum.Catalog(db) if QUOTUM else None
+REPLY_MODELS = QUOTUM_CATALOG.models if QUOTUM else LEGACY_MODELS
+MODEL_PAGE = 10
+
+
 def reply_model(chat):
     row = db.execute("SELECT model FROM reply_models WHERE chat=?", (chat,)).fetchone()
-    return row[0] if row and row[0] in REPLY_MODELS else None
+    if row:
+        model = quotum.ALIASES.get(row[0], row[0]) if QUOTUM else row[0]
+        if model in REPLY_MODELS:
+            return model
+    return None
 
 
 def set_reply_model(chat, choice):
@@ -2375,18 +2415,27 @@ def set_reply_model(chat, choice):
             raise ValueError("Неизвестная модель")
 
 
-def model_menu(chat):
+def model_menu(chat, page=None):
     current = reply_model(chat)
 
     def button(key, label):
         mark = "✓ " if key == (current or "default") else ""
+        if QUOTUM and key != "default":
+            key = quotum.button_id(key)
         return InlineKeyboardButton(text=mark + label, callback_data="adxmodel:" + key)
 
     rows = [[button("default", "По умолчанию · MODEL")]]
     pending = []
-    for key, label in REPLY_MODELS.items():
+    models = list(REPLY_MODELS.items())
+    pages = (len(models) + MODEL_PAGE - 1) // MODEL_PAGE
+    if QUOTUM:
+        if page is None:
+            page = list(REPLY_MODELS).index(current) // MODEL_PAGE if current else 0
+        page = max(0, min(page, pages - 1))
+        models = models[page * MODEL_PAGE : (page + 1) * MODEL_PAGE]
+    for key, label in models:
         item = button(key, label)
-        if len(label) > 20:
+        if QUOTUM or len(label) > 20:
             if pending:
                 rows.append(pending)
                 pending = []
@@ -2398,9 +2447,21 @@ def model_menu(chat):
                 pending = []
     if pending:
         rows.append(pending)
+    intro = ""
+    if QUOTUM:
+        if pages > 1:
+            rows.append(
+                [
+                    InlineKeyboardButton(text=arrow, callback_data=f"adxmodel:page:{dest % pages}")
+                    for arrow, dest in (("‹ Назад", page - 1), ("Дальше ›", page + 1))
+                ]
+            )
+        intro = f"Quotum · {len(REPLY_MODELS)} моделей · стр. {page + 1}/{pages}\n"
+        if QUOTUM_CATALOG.stale:
+            intro += "Показан сохранённый или резервный список. Обнови через /adx_model.\n"
     title = current or f"{MODEL} (по умолчанию)"
     return (
-        f"Модель ответов в этом чате — {title}\nМодель для сцен — {ART_MODEL or current or DEEP_MODEL}"
+        f"{intro}Модель ответов в этом чате — {title}\nМодель для сцен — {ART_MODEL or current or DEEP_MODEL}"
         + (" (задана в ART_MODEL)" if ART_MODEL else "")
         + "\nВыбор действует со следующего запроса.",
         InlineKeyboardMarkup(inline_keyboard=rows),
@@ -2468,9 +2529,12 @@ async def say_as_bot(message: Message, bot: Bot):
 async def choose_model(message: Message, bot: Bot):
     if message.sender_chat or not await may_change_model(message.chat, message.from_user, bot):
         return await message.reply("Модель группы меняет администратор от своего имени.")
+    if QUOTUM:
+        await QUOTUM_CATALOG.refresh(db)
     parts = (message.text or message.caption or "").split(maxsplit=1)
     if len(parts) > 1:
-        choice = parts[1].strip().lower()
+        value = parts[1].strip().casefold()
+        choice = next((key for key in REPLY_MODELS if key.casefold() == value), value)
         if choice == "default" or choice in REPLY_MODELS:
             set_reply_model(message.chat.id, choice)
         else:
@@ -2485,11 +2549,17 @@ async def model_button(callback: CallbackQuery, bot: Bot):
     if not isinstance(message, Message) or not await may_change_model(message.chat, callback.from_user, bot):
         return await callback.answer("Нет прав на смену модели.", show_alert=True)
     choice = callback.data.partition(":")[2]
-    if choice != "default" and choice not in REPLY_MODELS:
-        return await callback.answer("Открой /adx_model заново.", show_alert=True)
-    set_reply_model(message.chat.id, choice)
-    text, keyboard = model_menu(message.chat.id)
-    await callback.answer("Выбрано · " + REPLY_MODELS.get(choice, "По умолчанию"))
+    if QUOTUM and re.fullmatch(r"page:[0-9]{1,5}", choice):
+        text, keyboard = model_menu(message.chat.id, int(choice[5:]))
+        await callback.answer()
+    else:
+        if QUOTUM and choice != "default":
+            choice = next((key for key in REPLY_MODELS if quotum.button_id(key) == choice), None)
+        if choice != "default" and choice not in REPLY_MODELS:
+            return await callback.answer("Открой /adx_model заново.", show_alert=True)
+        set_reply_model(message.chat.id, choice)
+        text, keyboard = model_menu(message.chat.id)
+        await callback.answer("Выбрано · " + REPLY_MODELS.get(choice, "По умолчанию"))
     try:
         await message.edit_text(text, reply_markup=keyboard)
     except TelegramBadRequest as exc:
@@ -4707,7 +4777,7 @@ PHOTO_CMD = re.compile(r"^/фото(?:@(\w+))?(?:\s+(.*))?$", re.I | re.S)
 
 
 async def tooken_image(prompt: str, source=None, mime="image/jpeg", *, high_quality=True) -> bytes:
-    key = next((k for k, _, _ in PROVIDERS if k.startswith("tc_live_")), None)
+    key = TOOKEN_KEY or next((k for k, _, _ in PROVIDERS if k.startswith("tc_live_")), None)
     if not key:
         raise ApiError("Не найден ключ Tooken среди ключей бота.")
     endpoint = "generations"

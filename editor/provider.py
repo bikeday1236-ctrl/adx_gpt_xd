@@ -106,6 +106,12 @@ def failure(error, http=None):
         return InputError(
             "Модель не принимает фото. Выбери модель с поддержкой изображений или настрой VISION_MODEL.", 400
         )
+    if re.search(r"free-daily-cap|(?:free|officina)-quota-spent|daily-budget|free-pool-spent", data):
+        return ApiError("Исчерпан дневной лимит Quotum для ключа, аккаунта или модели.", 429)
+    if "model-not-in-key" in data:
+        return ApiError("Эта модель недоступна на ключе Quotum. Проверь /adx_model.", 401)
+    if "duplicate_response" in data:
+        return ApiError("Quotum уже принял запрос, но не вернул копию ответа.", 409)
     if re.search(
         r"insufficient.quota|quota.exceeded|quota.exhausted|exceeded.{0,20}quota|billing.hard.limit", data
     ):
@@ -137,3 +143,29 @@ def failure(error, http=None):
     ):
         return ApiError("Провайдер не принял модель или параметры. Проверь /adx_model.", 400)
     return ApiError("Провайдер прервал ответ. Полный результат не получен.", 502)
+
+
+class KeyCooldowns:
+    """Remember rejected key/model pairs only in this process."""
+
+    def __init__(self):
+        self.until = {}
+
+    def ready(self, routes):
+        now = time.monotonic()
+        self.until = {route: value for route, value in self.until.items() if value[0] > now}
+        active = [route for route in routes if route not in self.until]
+        if routes and not active:
+            when, status = min(self.until[route] for route in routes)
+            raise ApiError(
+                f"Лимит на всех настроенных ключах для модели. Следующая проверка через {int(when-now)+1} с.",
+                status,
+            )
+        return active
+
+    def pause(self, route, status, headers):
+        delay = headers.get("Retry-After")
+        wait = 300 if status == 402 else 60
+        if isinstance(delay, str) and re.fullmatch(r"\d{1,8}", delay):
+            wait = max(1, min(86400, int(delay)))
+        self.until[route] = (time.monotonic() + wait, status)

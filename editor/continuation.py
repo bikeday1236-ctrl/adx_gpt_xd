@@ -116,11 +116,14 @@ async def source(messages, request, notice, *, html=False, prefix=""):
                 compact = True
                 reason = str(exc)
                 continue
-            if exc.status not in provider.TRANSIENT:
+            # A busy provider can interrupt a stream after valid source bytes.
+            # Save those bytes and resume from the new prefix, never replay the old prompt.
+            partial = visible(getattr(exc, "partial", ""))
+            if exc.status not in provider.TRANSIENT and not (exc.status == 429 and partial.strip()):
                 if not prefix or exc.status in (None, 403):
                     raise
                 return prefix, str(exc)
-            piece = visible(getattr(exc, "partial", ""))
+            piece = partial
             retry_stream = bool(prefix and exc.status in (504, 524) and not piece.strip())
             if isinstance(exc, OutputLimit):
                 limit_notice = str(exc) + " · "

@@ -19,6 +19,7 @@ class Job:
         self._status = "В очереди"
         self.cancelled = False
         self.running = False
+        self.permit = None
         self.finished = False
 
     @property
@@ -173,24 +174,40 @@ class RequestQueue:
         for pos, job in enumerate(self.waiting, 1):
             job.status = f"Жду свободное место · позиция в общей очереди: {pos}"
 
-    @asynccontextmanager
-    async def slot(self, job, semaphore):
-        """Only lane heads enter the global FIFO, after their own cooldown."""
+    async def _acquire(self, job, semaphore):
         self.waiting.append(job)
         if semaphore.locked():
             self._positions()
         try:
             await semaphore.acquire()
+            job.permit = semaphore
         finally:
             self.waiting.remove(job)
             self._positions()
+
+    async def pause(self, job, seconds):
+        """Keep the sender's place, but let another job work during provider backoff."""
+        if not job or job.task is not asyncio.current_task() or job.permit is None:
+            await asyncio.sleep(seconds)
+            return
+        semaphore, job.permit = job.permit, None
+        semaphore.release()
+        await asyncio.sleep(seconds)
+        await self._acquire(job, semaphore)
+
+    @asynccontextmanager
+    async def slot(self, job, semaphore):
+        """Only lane heads enter the global FIFO, after their own cooldown."""
+        await self._acquire(job, semaphore)
         try:
             job.running = True
             job.started = asyncio.get_running_loop().time()
             yield
         finally:
             job.running = False
-            semaphore.release()
+            if job.permit is not None:
+                job.permit.release()
+                job.permit = None
 
     def done(self, job):
         job.finished = True

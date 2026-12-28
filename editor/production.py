@@ -102,11 +102,15 @@ DEEPSEEK_EFFORT = "high"
 DEEPSEEK_TOKENS = 32768
 
 
-def production_payloads(plain, tools, stream, token_limit, *, recover_empty=False, no_thinking=False):
+def production_payloads(
+    plain, tools, stream, token_limit, *, recover_empty=False, no_thinking=False, quotum_code=False
+):
     """Negotiate only on rejected parameters. Never resend a successful request here."""
     model = plain["model"].lower()
     levels = ("xhigh", "max", "high") if "gpt" in model else ("max", "xhigh", "high")
-    if recover_empty:
+    if quotum_code:
+        levels = ("low", "none") if recover_empty else ("medium", "low", "none")
+    elif recover_empty:
         # Only after two length stops with no visible output. Preserve the token cap.
         levels = ("medium",)
     options = {}

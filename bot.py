@@ -549,6 +549,8 @@ async def update_notes(scope):
     revision = notes_revision[scope[0]]
     try:
         async with note_slot:
+            if QUOTUM and request_queue.lanes:
+                return
             rows = history(scope, -1, 0, time.time() + 60, 80)
             if not rows:
                 return
@@ -1143,7 +1145,7 @@ def reply_delta(choice):
         raise ApiError("Фильтр модели отклонил запрос.")
     if choice.get("finish_reason") in ("error", "failed", "incomplete") or choice.get("error"):
         error = provider.failure(choice.get("error") or choice.get("finish_reason"))
-        if error.status in provider.TRANSIENT:
+        if error.status in provider.TRANSIENT or error.status == 429:
             error.partial = visible_text(delta.get("content", choice.get("text")))
         raise error
     return {**delta, "content": visible_text(delta.get("content", choice.get("text")))}
@@ -1230,6 +1232,24 @@ async def retry_notice(stage):
     await asyncio.sleep(0.75)
 
 
+def model_routes(messages, deep, art, selected):
+    has_media = any(isinstance(m.get("content"), list) for m in messages)
+    routes = []
+    for key, url, model in PROVIDERS:
+        if url == PROVIDERS[0][1]:
+            model = PROVIDERS[0][2]
+            if deep:
+                model = DEEP_MODEL
+            if art:
+                model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
+        if selected and not art:
+            model = selected
+        if has_media and VISION_MODEL:
+            model = VISION_MODEL
+        routes.append((key, url, model))
+    return routes
+
+
 async def complete(
     messages,
     deep=False,
@@ -1245,17 +1265,30 @@ async def complete(
     retry_stream=False,
 ):
     request_id = uuid.uuid4()
-    # Retry a failed inference only. Telegram delivery and tool execution stay outside this loop.
-    for attempt in range(2):
+    # A quota wait must not use a continuation step or replay Telegram/tool actions.
+    job = ACTIVE_JOB.get()
+    routes = model_routes(messages, deep, art, selected)
+    serialize = routes and all(
+        key.startswith("qf_") or (key.startswith("qk_") and model.startswith("officina-"))
+        for key, _, model in routes
+    )
+    code_wait = source and QUOTUM
+    waits = 0
+    retried = False
+    while True:
         try:
-            free_only = PROVIDERS and all(key.startswith("qf_") for key, _, _ in PROVIDERS)
-            async with FREE_QUEUE if free_only else nullcontext():
+            if serialize and FREE_QUEUE.locked() and job:
+                job.status = "Ожидаю свободный запрос Quotum"
+            async with FREE_QUEUE if serialize else nullcontext():
+                if source and job:
+                    job.status = "Пишу код" + getattr(job, "code_progress", "")
                 return await complete_once(
                     messages,
                     deep,
                     tools,
                     art,
                     request_id=request_id,
+                    all_routes=routes,
                     selected=selected,
                     plain_art=plain_art,
                     creative=creative,
@@ -1265,15 +1298,20 @@ async def complete(
                     retry_stream=retry_stream,
                 )
         except provider.WaitingForKeys as exc:
-            if attempt or exc.retry_in is None or exc.retry_in > 30:
+            if exc.retry_in is None or exc.retry_in > (300 if code_wait else 30):
                 raise
-            job = ACTIVE_JOB.get()
+            if waits >= (8 if code_wait else 1):
+                raise
+            seconds = max(exc.retry_in, min(60, 5 * 2**waits)) if code_wait else exc.retry_in
+            waits += 1
             if job:
-                job.status = f"API занят · повтор через {exc.retry_in} с"
-            await asyncio.sleep(exc.retry_in)
+                label = "Код" + getattr(job, "code_progress", "") if source else "Запрос"
+                job.status = f"{label} · API занят · повтор {waits} через {seconds} с"
+            await request_queue.pause(job, seconds)
         except ApiError as exc:
-            if art or source or attempt or exc.status not in provider.TRANSIENT:
+            if art or source or retried or exc.status not in provider.TRANSIENT:
                 raise
+            retried = True
             reason = str(exc) if isinstance(exc, continuation.OutputLimit) else "Связь с моделью прервалась"
             await retry_notice(reason + " · повторяю запрос 2/2")
 
@@ -1285,6 +1323,7 @@ async def complete_once(
     art: bool = False,
     *,
     request_id: uuid.UUID | None = None,
+    all_routes=None,
     selected: str | None = None,
     plain_art: bool = False,
     creative: bool = False,
@@ -1293,21 +1332,8 @@ async def complete_once(
     recover_empty: bool = False,
     retry_stream: bool = False,
 ) -> dict:
-    has_media = any(isinstance(m["content"], list) for m in messages)
-    routes = []
-    for key, url, model in PROVIDERS:
-        if url == PROVIDERS[0][1]:
-            model = PROVIDERS[0][2]
-            if deep:
-                model = DEEP_MODEL
-            if art:
-                model = ART_MODEL or ART_SELECTION.get() or DEEP_MODEL
-        if selected and not art:
-            model = selected
-        if has_media and VISION_MODEL:
-            model = VISION_MODEL
-        routes.append((key, url, model))
-    all_routes = routes
+    if all_routes is None:
+        all_routes = model_routes(messages, deep, art, selected)
     routes = KEY_COOLDOWNS.ready(all_routes)
     request_id = request_id or uuid.uuid4()
     try:
@@ -1322,6 +1348,11 @@ async def complete_once(
                     # Honour explicit host limits. Only raise the default after an empty, length-limited reply.
                     if expand and budget and not os.getenv("ART_MAX_TOKENS" if art else "CODE_MAX_TOKENS"):
                         budget *= 2
+                    quotum_code = (
+                        source and url == quotum.URL and model.startswith("officina-deepseek-v4-1-flash")
+                    )
+                    if quotum_code and key.startswith("qf_"):
+                        budget = min(budget or 8192, 8192)
                     tries = production.production_payloads(
                         plain,
                         tools,
@@ -1329,7 +1360,8 @@ async def complete_once(
                         and not plain_art
                         and (retry_stream or provider.stream_allowed(url, model)),
                         budget,
-                        recover_empty=recover_empty,
+                        recover_empty=recover_empty or (quotum_code and expand),
+                        quotum_code=quotum_code,
                         no_thinking=art and "deepseek" in model.lower(),
                     )
                 else:
@@ -1381,7 +1413,9 @@ async def complete_once(
                                     budget = payload.get("max_tokens", payload.get("max_completion_tokens"))
                                     detail += f" · бот запросил до {budget} токенов" if budget else " · предел API неизвестен"
                                 error = type(exc)(f"{model} · {detail}", exc.status)
-                                if fragments is not None and exc.status in provider.TRANSIENT:
+                                if fragments is not None and (
+                                    exc.status in provider.TRANSIENT or (source and exc.status == 429)
+                                ):
                                     error.partial = "".join(fragments) + getattr(exc, "partial", "")
                                     log.info(
                                         "Ответ %s · сохранено символов %d · бюджет %s",
@@ -4091,17 +4125,26 @@ async def write_source(message, bot, folder, task, selected, *, prefix=""):
         {"role": "user", "content": content},
     ]
     generate = partial(complete, deep=task.deep, selected=selected, creative=True, source=True)
-    code, reason = await continuation.source(messages, generate, retry_notice, html=website, prefix=prefix)
+    job = ACTIVE_JOB.get()
+    if job:
+        job.code_progress = ""
+
+    async def code_notice(stage):
+        if job:
+            job.code_progress = " · " + stage.split("Продолжаю код · ")[-1]
+        await retry_notice(stage)
+
+    code, reason = await continuation.source(messages, generate, code_notice, html=website, prefix=prefix)
     key = user_key(message)
     if reason:
         if code == prefix:
-            raise ApiError("Продолжение не получено. Черновик остался прежним. " + reason[:250])
+            raise ApiError("Продолжение не получено. Черновик остался прежним. " + reason[:850])
         data = code.encode()
         resumable = bool(key[1] and not message.sender_chat and len(data) <= MEDIA_LIMIT)
-        hint = " Для продолжения ответь на файл командой /continue в течение 30 минут." if resumable else ""
+        hint = "\nДля продолжения ответь на файл командой /continue в течение 30 минут." if resumable else ""
         sent = await message.reply_document(
             BufferedInputFile(data, "partial.txt"),
-            caption="⚠️ Код не завершён. " + reason[:250] + hint,
+            caption="⚠️ Код не завершён. " + reason[:850] + hint,
         )
         if resumable:
             draft_key = (*key, sent.message_id)
@@ -4753,7 +4796,7 @@ async def run_queued(message, work, *, studio=False):
     except TimeoutError:
         failure = f"Лимит ожидания истёк на этапе «{job.status}»."
     except ApiError as exc:
-        failure = str(exc)[:450]
+        failure = str(exc)[:1024]
     except ValueError as exc:
         if studio:
             failure = "Не удалось собрать проект. " + str(exc)[:450]

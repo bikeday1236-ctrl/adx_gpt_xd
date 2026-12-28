@@ -122,9 +122,9 @@ class Quotum(unittest.IsolatedAsyncioTestCase):
             r.headers = {}
             r.status = 200
             if isinstance(result, tuple):
-                r.status, body = result
+                r.status, body = result[:2]
                 r.text = AsyncMock(return_value=body)
-                r.headers = {"Retry-After": "7"}
+                r.headers = {"Retry-After": result[2] if len(result) > 2 else "7"}
             elif isinstance(result, list):
 
                 async def chunks():
@@ -283,3 +283,98 @@ class Quotum(unittest.IsolatedAsyncioTestCase):
         ):
             await asyncio.gather(self.b.complete([]), self.b.complete([], art=True))
         self.assertEqual(peak, 1)
+
+    async def test_source_recovers_mixed_three_keys(self):
+        self.routes.append(("qk_three", quotum.URL, "host"))
+        self.respond(
+            {"choices": [{"message": {"content": "<html>\n<<<ADX_MORE>>>"}}]},
+            (429, "free-queue-full"),
+            (429, "unknown"),
+            (429, "free-daily-cap"),
+            (429, "free-queue-full"),
+            (429, "unknown"),
+            {"choices": [{"message": {"content": "done</html>"}}]},
+        )
+        waits = []
+
+        async def advance(job, seconds):
+            waits.append(seconds)
+            for k in list(self.cool.until):
+                if k[0] != "qk_three":
+                    del self.cool.until[k]
+
+        async def generate(messages, **kw):
+            return await self.b.complete(messages, selected=quotum.DEFAULT, source=True, creative=True, **kw)
+
+        with patch.object(self.b.request_queue, "pause", side_effect=advance):
+            result = await self.b.continuation.source(
+                [dict(role="user", content="site")], generate, AsyncMock(), html=True
+            )
+        self.assertEqual(result, ("<html>\ndone</html>", ""))
+        self.assertEqual(waits, [7, 10])
+        calls = [c.kwargs for c in self.post.call_args_list]
+        self.assertEqual(len(calls), 7)
+        self.assertEqual(len({c["headers"]["Idempotency-Key"] for c in calls[1:]}), 1)
+        self.assertEqual(calls[1]["json"]["reasoning_effort"], "medium")
+        self.assertEqual(calls[-1]["json"]["messages"][-2]["content"], "<html>\n")
+        self.assertEqual(sum(c["headers"]["Authorization"] == "Bearer qk_three" for c in calls), 1)
+
+    async def test_code_partial_stream_429_resume(self):
+        self.respond(
+            [
+                b'data: {"choices":[{"delta":{"content":"<html>visible"}}]}\n',
+                b'data: {"error":{"code":"free-queue-full"}}\n',
+            ],
+            {"choices": [{"message": {"content": "</html>"}}]},
+        )
+
+        async def generate(messages, **kw):
+            return await self.b.complete(messages, source=True, creative=True, **kw)
+
+        result = await self.b.continuation.source(
+            [dict(role="user", content="site")], generate, AsyncMock(), html=True
+        )
+        self.assertEqual(result, ("<html>visible</html>", ""))
+        self.assertEqual(self.post.call_args.kwargs["json"]["messages"][-2]["content"], "<html>visible")
+
+    async def test_unknown_429_without_header_and_long_retry_after(self):
+        self.routes[:] = [("qf_example", quotum.URL, quotum.DEFAULT)]
+        self.respond({"error": {"status": 429}}, (429, "free-queue-full", "42"), None)
+        waits = []
+
+        def advance(job, seconds):
+            waits.append(seconds)
+            self.cool.until.clear()
+
+        with patch.object(self.b.request_queue, "pause", side_effect=advance):
+            await self.b.complete([], creative=True, source=True)
+        self.assertEqual(waits, [5, 42])
+        self.assertLessEqual(self.post.call_args.kwargs["json"]["max_tokens"], 8192)
+
+    async def test_daily_only_no_wait_and_complete_caption(self):
+        self.routes.append(("qk_three", quotum.URL, "host"))
+        msg = NS(
+            chat=NS(id=123, type="private"),
+            from_user=NS(id=10),
+            sender_chat=None,
+            reply_document=AsyncMock(return_value=NS(message_id=55)),
+        )
+        task = self.b.CodeTask("write html", "site", [], [], False)
+        with (
+            patch.object(self.b.request_queue, "pause", new_callable=AsyncMock) as sleep,
+            patch.object(self.b, "retry_notice", AsyncMock()),
+            patch.object(self.b, "code_drafts", {}),
+            patch.object(self.b, "user_key", return_value=(123, 10, 0)),
+        ):
+            self.respond(
+                {"choices": [{"message": {"content": "<html>\n<<<ADX_MORE>>>"}}]},
+                (429, "free-daily-cap"),
+                (429, "daily-budget"),
+                (429, "free-quota-spent"),
+            )
+            await self.b.write_source(msg, None, ".", task, quotum.DEFAULT)
+            sleep.assert_not_awaited()
+            caption = msg.reply_document.await_args.kwargs["caption"]
+            self.assertIn("free-quota-spent", caption)
+            self.assertIn("/continue", caption)
+            self.assertLess(len(caption), 1024)

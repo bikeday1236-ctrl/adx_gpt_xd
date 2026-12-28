@@ -211,8 +211,6 @@ class KeyCooldowns:
         wait = 300 if isinstance(error, DayLimit) else 5
         if explicit:
             wait = max(1, min(86400, int(delay)))
-        retry = isinstance(error, Busy) or (
-            error.status == 429 and not isinstance(error, DayLimit) and bool(explicit)
-        )
+        retry = error.status == 429 and not isinstance(error, DayLimit)
         reason = f"HTTP {http} · {str(error)[:105]}"
         self.until[route] = (time.monotonic() + wait, error.status, reason, retry)

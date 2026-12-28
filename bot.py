@@ -42,7 +42,7 @@ from aiogram.types import (
 )
 
 from chat_import import ImportIssue, import_group
-from editor import continuation, furry, knb, production, provider, quick, scene3d, world3d
+from editor import bugshot, continuation, duels, furry, knb, production, provider, quick, scene3d, world3d
 from editor.director import GUIDE, Director
 from editor.graphics import export_subtitles, subtitles
 from editor.jobs import Job, RequestQueue
@@ -187,6 +187,7 @@ HELP = (
     "/cutout — убрать фон фото, /cutout #00FF00 — убрать зелёный фон\n"
     "/find фраза — поиск в теме, /chatinfo — доступная история\n"
     "/кнб — ответь сопернику или напиши /кнб @ник1 @ник2. Проигрыш — мут на минуту, если есть права.\n"
+    "/багшот — дуэль роботов, ответь сопернику или напиши /багшот @ник. Проигрыш — мут на минуту, если есть права.\n"
     "/members — участники группы, /members 2 — следующая страница\n"
     "/history — настройки хранения для администраторов\n"
     "/presets — стили, форматы и примеры монтажа\n"
@@ -200,7 +201,7 @@ HELP = (
 
 log = logging.getLogger("adhgpt")
 dp = Dispatcher()
-knb.register(dp)
+duels.register(dp, knb.Match, bugshot.Match)
 semaphore = asyncio.Semaphore(MAX_PARALLEL)
 request_queue = RequestQueue()
 busy = request_queue.lanes

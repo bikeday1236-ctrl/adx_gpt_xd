@@ -9,7 +9,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from aiogram.types import ChatPermissions, Message, Update
 
-from editor import knb
+from editor import duels, knb
 
 
 def person(uid, name=None):
@@ -18,7 +18,7 @@ def person(uid, name=None):
 
 class GameTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.games = knb.Games()
+        self.games = duels.Games(knb.Match)
         self.chat = NS(id=-123, type="supergroup")
         self.bot = NS(
             id=100,
@@ -142,7 +142,7 @@ class GameTests(unittest.IsolatedAsyncioTestCase):
             await self.tap(1, "r")
             await self.tap(2, "p")
         self.bot.get_chat_member.side_effect = lambda chat, uid: NS(can_restrict_members=False)
-        self.assertIn("нет права", await knb.mute(self.bot, 1, 2))
+        self.assertIn("нет права", await duels.mute(self.bot, 1, 2))
         self.bot.restrict_chat_member.assert_not_called()
 
     async def test_invalid_invites(self):
@@ -173,7 +173,7 @@ class GameTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_aiogram_forum(self):
         dp = Dispatcher()
-        knb.register(dp)
+        duels.register(dp, knb.Match)
         async with Bot("123456:mock") as client:
 
             def msg(uid, text, mid):

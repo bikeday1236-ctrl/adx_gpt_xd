@@ -22,6 +22,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -104,6 +105,7 @@ if TOOKEN_IMAGE_MODEL:
 
 QUOTUM, MODEL, PROVIDERS, TOOKEN_KEY = quotum.configure(os.environ)
 KEY_COOLDOWNS = provider.KeyCooldowns()
+FREE_QUEUE = asyncio.Lock()
 
 
 def configured_model(name):
@@ -925,6 +927,13 @@ async def request_kind(request: str, selected=None) -> str:
         re.I,
     ):
         return "chat"
+    # Do not spend a Quotum call or occupy the free queue just to classify a message.
+    if QUOTUM:
+        if re.search(r"\b(?:чат[аеу]?|переписк\w*|повідомлен\w*)\b", request, re.I) and re.search(
+            r"обсужд|писал|говорил|сводк|итог|резюме|перескаж|обговор|підсум", request, re.I
+        ):
+            return "chat"
+        return "normal"
     try:
         answer = (await ask(request[:1500], system=KIND_SYSTEM, selected=selected)).lower()
     except ApiError:
@@ -1239,20 +1248,29 @@ async def complete(
     # Retry a failed inference only. Telegram delivery and tool execution stay outside this loop.
     for attempt in range(2):
         try:
-            return await complete_once(
-                messages,
-                deep,
-                tools,
-                art,
-                request_id=request_id,
-                selected=selected,
-                plain_art=plain_art,
-                creative=creative,
-                source=source,
-                expand=expand,
-                recover_empty=recover_empty,
-                retry_stream=retry_stream,
-            )
+            free_only = PROVIDERS and all(key.startswith("qf_") for key, _, _ in PROVIDERS)
+            async with FREE_QUEUE if free_only else nullcontext():
+                return await complete_once(
+                    messages,
+                    deep,
+                    tools,
+                    art,
+                    request_id=request_id,
+                    selected=selected,
+                    plain_art=plain_art,
+                    creative=creative,
+                    source=source,
+                    expand=expand,
+                    recover_empty=recover_empty,
+                    retry_stream=retry_stream,
+                )
+        except provider.WaitingForKeys as exc:
+            if attempt or exc.retry_in is None or exc.retry_in > 30:
+                raise
+            job = ACTIVE_JOB.get()
+            if job:
+                job.status = f"API занят · повтор через {exc.retry_in} с"
+            await asyncio.sleep(exc.retry_in)
         except ApiError as exc:
             if art or source or attempt or exc.status not in provider.TRANSIENT:
                 raise
@@ -1289,7 +1307,8 @@ async def complete_once(
         if has_media and VISION_MODEL:
             model = VISION_MODEL
         routes.append((key, url, model))
-    routes = KEY_COOLDOWNS.ready(routes)
+    all_routes = routes
+    routes = KEY_COOLDOWNS.ready(all_routes)
     request_id = request_id or uuid.uuid4()
     try:
         async with aiohttp.ClientSession(timeout=MODEL_TIMEOUT) as session:
@@ -1344,11 +1363,13 @@ async def complete_once(
                                 log.warning(
                                     "Model %s HTTP 200 stream=%s: %s", model, bool(payload.get("stream")), exc
                                 )
-                                if exc.status in (402, 429) and len(PROVIDERS) > 1:
-                                    KEY_COOLDOWNS.pause(route, exc.status, resp.headers)
-                                    if more and not any(fragments or []) and not getattr(exc, "partial", ""):
-                                        switch_key = True
-                                        break
+                                if exc.status in (402, 429) and (len(PROVIDERS) > 1 or url == quotum.URL):
+                                    KEY_COOLDOWNS.pause(route, exc, resp.headers)
+                                    if not any(fragments or []) and not getattr(exc, "partial", ""):
+                                        if more:
+                                            switch_key = True
+                                            break
+                                        KEY_COOLDOWNS.ready(all_routes)
                                 if (
                                     payload.get("stream")
                                     and exc.status in provider.TRANSIENT
@@ -1384,16 +1405,16 @@ async def complete_once(
                                 )
                         else:
                             detail = (await resp.text())[:600].lower()
-                            cause = provider.failure(detail, status)
-                            log.warning("Model %s HTTP %s: %s", model, status, cause)
-                            delay = provider.retry_delay(resp.headers) if cause.status == 429 else ""
-                            cause = type(cause)(f"{model} · HTTP {status} · {cause}{delay}", cause.status)
+                            raw_cause = provider.failure(detail, status)
+                            log.warning("Model %s HTTP %s: %s", model, status, raw_cause)
+                            delay = provider.retry_delay(resp.headers) if raw_cause.status == 429 else ""
+                            cause = type(raw_cause)(f"{model} · HTTP {status} · {raw_cause}{delay}", raw_cause.status)
                             if url == quotum.URL and status == 202:
                                 raise ApiError("Quotum ещё обрабатывает этот запрос.", 202)
                             if cause.status == 403:
                                 raise cause
                             if cause.status in (402, 429) and more:
-                                KEY_COOLDOWNS.pause(route, cause.status, resp.headers)
+                                KEY_COOLDOWNS.pause(route, raw_cause, resp.headers, status)
                                 switch_key = True
                                 break
                             if (art or source) and status in (400, 402, 422) and not reduced:
@@ -1417,8 +1438,9 @@ async def complete_once(
                                     await retry_notice(f"{cause} · повторяю с {cap} токенами")
                                     continue
                             if cause.status in (402, 429):
-                                if len(PROVIDERS) > 1:
-                                    KEY_COOLDOWNS.pause(route, cause.status, resp.headers)
+                                if len(PROVIDERS) > 1 or url == quotum.URL:
+                                    KEY_COOLDOWNS.pause(route, raw_cause, resp.headers, status)
+                                    KEY_COOLDOWNS.ready(all_routes)
                                 raise cause
                             if status in (400, 422) and (
                                 cause.status in (401, 409) or isinstance(cause, provider.InputError)

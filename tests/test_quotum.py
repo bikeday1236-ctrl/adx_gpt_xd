@@ -202,6 +202,10 @@ class Quotum(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ApiError) as error:
                 await self.b.complete([])
             self.assertNotIn("qk_", str(error.exception))
+            self.assertIn("Ключ 1 · HTTP 429", str(error.exception))
+            self.assertIn("daily-budget", str(error.exception))
+            self.assertIn("Ключ 2 · HTTP 402", str(error.exception))
+            self.assertIsNone(error.exception.retry_in)
         self.assertEqual(self.post.call_count, 2)
 
     async def test_duplicate_and_pending_are_not_replayed(self):
@@ -220,3 +224,62 @@ class Quotum(unittest.IsolatedAsyncioTestCase):
         await self.b.complete([], selected="one")
         await self.b.complete([], selected="two")
         self.assertEqual(self.post.call_args.kwargs["headers"]["Authorization"], "Bearer qk_one")
+
+    async def test_quotum_local_classifier(self):
+        for prompt, kind in [
+            ("привет", "normal"),
+            ("кто самый активный", "stats"),
+            ("перескажи чат", "chat"),
+            ("сводка чата", "chat"),
+        ]:
+            self.assertEqual(await self.b.request_kind(prompt), kind)
+        self.post.assert_not_called()
+
+    async def test_busy_then_recover(self):
+        self.respond((429, "free-queue-full"), (503, "free-preempted"), None)
+
+        async def advance(seconds):
+            self.assertEqual(seconds, 7)
+            self.cool.until.clear()
+
+        with patch.object(asyncio, "sleep", side_effect=advance) as sleep:
+            self.assertEqual((await self.b.complete([]))["content"], "ok")
+            sleep.assert_awaited_once()
+        self.assertEqual(self.post.call_count, 3)
+
+    async def test_no_infinite_wait(self):
+        self.respond(*[(429, "free-queue-full")] * 4)
+        with patch.object(asyncio, "sleep", side_effect=lambda seconds: self.cool.until.clear()) as sleep:
+            with self.assertRaisesRegex(ApiError, "free-queue-full"):
+                await self.b.complete([])
+            sleep.assert_awaited_once()
+        self.assertEqual(self.post.call_count, 4)
+
+    async def test_shorter_request_not_blocked_by_price(self):
+        self.respond(
+            {"error": {"code": "insufficient_credit"}}, {"error": {"code": "insufficient_credit"}}, None
+        )
+        with self.assertRaisesRegex(ApiError, "средств"):
+            await self.b.complete([])
+        self.assertEqual((await self.b.complete([]))["content"], "ok")
+
+    async def test_free_calls_serialize(self):
+        active = 0
+        peak = 0
+
+        async def inference(*args, **kwargs):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return {"content": "ok"}
+
+        with patch.multiple(
+            self.b,
+            PROVIDERS=[("qf_demo", quotum.URL, "host")],
+            FREE_QUEUE=asyncio.Lock(),
+            complete_once=inference,
+        ):
+            await asyncio.gather(self.b.complete([]), self.b.complete([], art=True))
+        self.assertEqual(peak, 1)

@@ -1,6 +1,7 @@
 """Classify model failures without exposing provider messages in group chats."""
 
 import json
+import math
 import re
 import time
 
@@ -76,6 +77,30 @@ def retry_delay(headers):
     return ""
 
 
+QUOTUM_LIMITS = {
+    "free-daily-cap": "Дневные токены модели исчерпаны",
+    "free-quota-spent": "Дневные токены модели исчерпаны",
+    "officina-quota-spent": "Квота модели исчерпана",
+    "free-pool-spent": "Исчерпан общий бесплатный пул Quotum",
+    "free-month-spent": "Исчерпан месячный лимит",
+    "free-messages-spent": "Исчерпан лимит бесплатных сообщений",
+    "daily-budget": "Исчерпан дневной бюджет ключа или проекта",
+}
+BUSY = {
+    "free-queue-full": "Очередь Quotum занята",
+    "free-preempted": "Quotum прервал бесплатный запрос",
+    "project-rate-limit": "Слишком много запросов проекта",
+}
+
+
+class Busy(ApiError):
+    """Temporary provider congestion, even when reported as HTTP 503."""
+
+
+class DayLimit(ApiError):
+    """A longer quota window, never automatically replay this request."""
+
+
 def failure(error, http=None):
     if isinstance(error, str):
         try:
@@ -106,8 +131,12 @@ def failure(error, http=None):
         return InputError(
             "Модель не принимает фото. Выбери модель с поддержкой изображений или настрой VISION_MODEL.", 400
         )
-    if re.search(r"free-daily-cap|(?:free|officina)-quota-spent|daily-budget|free-pool-spent", data):
-        return ApiError("Исчерпан дневной лимит Quotum для ключа, аккаунта или модели.", 429)
+    for code, text in QUOTUM_LIMITS.items():
+        if code in data:
+            return DayLimit(f"{text} ({code}).", 429)
+    for code, text in BUSY.items():
+        if code in data:
+            return Busy(f"{text} ({code}).", 429)
     if "model-not-in-key" in data:
         return ApiError("Эта модель недоступна на ключе Quotum. Проверь /adx_model.", 401)
     if "duplicate_response" in data:
@@ -115,7 +144,7 @@ def failure(error, http=None):
     if re.search(
         r"insufficient.quota|quota.exceeded|quota.exhausted|exceeded.{0,20}quota|billing.hard.limit", data
     ):
-        return ApiError("API сообщил об исчерпании квоты. Проверь лимиты ключа и модели.", 402)
+        return DayLimit("API сообщил об исчерпании квоты. Проверь лимиты ключа и модели.", 402)
     if re.search(
         r"insufficient.(?:funds|credits?|balance)|not enough (?:credits?|funds)|can only afford|payment.required|недостаточно средств",
         data,
@@ -145,8 +174,14 @@ def failure(error, http=None):
     return ApiError("Провайдер прервал ответ. Полный результат не получен.", 502)
 
 
+class WaitingForKeys(ApiError):
+    def __init__(self, message, status, retry_in):
+        super().__init__(message, status)
+        self.retry_in = retry_in
+
+
 class KeyCooldowns:
-    """Remember rejected key/model pairs only in this process."""
+    """Keep only sanitized provider explanations. Never expose a key or raw response."""
 
     def __init__(self):
         self.until = {}
@@ -156,16 +191,28 @@ class KeyCooldowns:
         self.until = {route: value for route, value in self.until.items() if value[0] > now}
         active = [route for route in routes if route not in self.until]
         if routes and not active:
-            when, status = min(self.until[route] for route in routes)
-            raise ApiError(
-                f"Лимит на всех настроенных ключах для модели. Следующая проверка через {int(when-now)+1} с.",
-                status,
-            )
+            errors = [self.until[r] for r in routes]
+            when, status, _, _ = min(errors, key=lambda item: item[0])
+            delay = math.ceil(when - now)
+            lines = [f"{routes[0][2]} · ответ API"]
+            for i, (_, _, reason, _) in enumerate(errors[:4], 1):
+                lines.append(f"Ключ {i} · {reason}")
+            lines.append(f"Ближайшая повторная проверка через {delay} с. Это не время сброса квоты.")
+            transient = [math.ceil(end - now) for end, _, _, retry in errors if retry]
+            raise WaitingForKeys("\n".join(lines), status, min(transient, default=None))
         return active
 
-    def pause(self, route, status, headers):
+    def pause(self, route, error, headers, http=200):
         delay = headers.get("Retry-After")
-        wait = 300 if status == 402 else 60
-        if isinstance(delay, str) and re.fullmatch(r"\d{1,8}", delay):
+        explicit = isinstance(delay, str) and re.fullmatch(r"[0-9]{1,8}", delay)
+        # A long, expensive request being refused does not rule out a shorter one.
+        if error.status == 402 and not explicit and not isinstance(error, DayLimit):
+            return
+        wait = 300 if isinstance(error, DayLimit) else 5
+        if explicit:
             wait = max(1, min(86400, int(delay)))
-        self.until[route] = (time.monotonic() + wait, status)
+        retry = isinstance(error, Busy) or (
+            error.status == 429 and not isinstance(error, DayLimit) and bool(explicit)
+        )
+        reason = f"HTTP {http} · {str(error)[:105]}"
+        self.until[route] = (time.monotonic() + wait, error.status, reason, retry)
